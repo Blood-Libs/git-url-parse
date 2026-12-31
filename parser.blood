@@ -1,0 +1,742 @@
+/// Zero-allocation single-pass byte scanner and RFC 3986 / WHATWG URL validator
+/// implementing full semantic parity with `git-url-parse 0.6.0` (`spec.rs` + `mod.rs`).
+namespace git_url_parse
+
+/// Internal result of scheme parsing.
+@derive(Copy, Eq)
+priv struct SchemeParse {
+    pub has_scheme: bool
+    pub span: Span
+    pub next_pos: u64
+}
+
+/// Internal result of userinfo parsing.
+@derive(Copy, Eq)
+priv struct UserinfoParse {
+    pub ok: bool
+    pub has_user: bool
+    pub user: Span
+    pub has_password: bool
+    pub password: Span
+    pub next_pos: u64
+}
+
+/// Internal result of hier-part parsing.
+@derive(Eq)
+priv struct HierParse {
+    pub ok: bool
+    pub has_user: bool
+    pub user: Span
+    pub has_password: bool
+    pub password: Span
+    pub has_host: bool
+    pub host: Span
+    pub port: Option<u16>
+    pub path: Span
+    pub next_pos: u64
+}
+
+/// Parses optional scheme (`git:` short form or `alpha *(alnum|'+'|'-'|'.') "://"`),
+/// matching `UrlSpecParser::parse_scheme` in `git-url-parse 0.6.0`.
+@inline(always)
+priv fn parse_scheme(data: [u8], n: u64) -> SchemeParse {
+    // Upstream `short_git_scheme_check`: matches leading `"git:"` first.
+    if n >= 4u64
+        && data[0u64] == 0x67u8
+        && data[1u64] == 0x69u8
+        && data[2u64] == 0x74u8
+        && data[3u64] == 0x3Au8
+    {
+        return SchemeParse {
+            has_scheme: true,
+            span: Span.new(0u64, 3u64),
+            next_pos: 4u64,
+        }
+    }
+
+    if n < 4u64 {
+        return SchemeParse { has_scheme: false, span: Span.empty(), next_pos: 0u64 }
+    }
+
+    // Must start with ASCII alpha (`alpha1`).
+    if (URI_LUT[data[0u64].to_u64()] & BIT_SCHEME_FIRST) == 0u8 {
+        return SchemeParse { has_scheme: false, span: Span.empty(), next_pos: 0u64 }
+    }
+
+    let i: u64 = 1u64
+    while i < n && (URI_LUT[data[i].to_u64()] & BIT_SCHEME_CONT) != 0u8 {
+        i += 1u64
+    }
+
+    // Must be immediately followed by "://".
+    if i + 3u64 <= n
+        && data[i] == 0x3Au8
+        && data[i + 1u64] == 0x2Fu8
+        && data[i + 2u64] == 0x2Fu8
+    {
+        return SchemeParse {
+            has_scheme: true,
+            span: Span.new(0u64, i),
+            next_pos: i + 3u64,
+        }
+    }
+
+    SchemeParse { has_scheme: false, span: Span.empty(), next_pos: 0u64 }
+}
+
+/// Parses optional userinfo (`user@` or `user:token@`), matching
+/// `UrlSpecParser::parse_userinfo` in `git-url-parse 0.6.0`.
+@inline(always)
+priv fn parse_userinfo(data: [u8], pos: u64, n: u64) -> UserinfoParse {
+    let at_pos: u64 = scan_userinfo_bytes(data, pos, n)
+    if at_pos >= n || data[at_pos] != 0x40u8 {
+        return UserinfoParse {
+            ok: true,
+            has_user: false,
+            user: Span.empty(),
+            has_password: false,
+            password: Span.empty(),
+            next_pos: pos,
+        }
+    }
+
+    // Empty userinfo before '@' (e.g., "@host"): upstream `opt(verify(..., !empty))`
+    // returns None and does NOT consume '@'.
+    if at_pos == pos {
+        return UserinfoParse {
+            ok: true,
+            has_user: false,
+            user: Span.empty(),
+            has_password: false,
+            password: Span.empty(),
+            next_pos: pos,
+        }
+    }
+
+    let colon: u64 = find_byte(data, pos, at_pos, 0x3Au8)
+    if colon == at_pos {
+        return UserinfoParse {
+            ok: true,
+            has_user: true,
+            user: Span.new(pos, at_pos),
+            has_password: false,
+            password: Span.empty(),
+            next_pos: at_pos + 1u64,
+        }
+    }
+
+    // Contains ':': must have non-empty user before ':' and non-empty token after ':'.
+    if colon == pos {
+        return UserinfoParse {
+            ok: false,
+            has_user: false,
+            user: Span.empty(),
+            has_password: false,
+            password: Span.empty(),
+            next_pos: pos,
+        }
+    }
+    let tok_start: u64 = colon + 1u64
+    let tok_end: u64 = find_byte(data, tok_start, at_pos, 0x3Au8)
+    if tok_end == tok_start {
+        return UserinfoParse {
+            ok: false,
+            has_user: false,
+            user: Span.empty(),
+            has_password: false,
+            password: Span.empty(),
+            next_pos: pos,
+        }
+    }
+
+    UserinfoParse {
+        ok: true,
+        has_user: true,
+        user: Span.new(pos, colon),
+        has_password: true,
+        password: Span.new(tok_start, tok_end),
+        next_pos: at_pos + 1u64,
+    }
+}
+
+/// Parses an ASCII unsigned 16-bit integer matching Rust `str::parse::<u16>()`
+/// (optional leading `'+'`, followed by 1+ ASCII digits `0..=65535`).
+@inline(always)
+priv fn parse_u16_rust(data: [u8], start: u64, end: u64) -> Option<u16> {
+    let i: u64 = start
+    if i >= end {
+        return .None
+    }
+    if data[i] == 0x2Bu8 {
+        i += 1u64
+        if i >= end {
+            return .None
+        }
+    }
+    let acc: u64 = 0u64
+    while i < end {
+        let b: u8 = data[i]
+        if b < 0x30u8 || b > 0x39u8 {
+            return .None
+        }
+        acc = acc * 10u64 + (b - 0x30u8).to_u64()
+        if acc > 65535u64 {
+            return .None
+        }
+        i += 1u64
+    }
+    .Some(acc.to_u16())
+}
+
+/// Parses authority + path (`UrlSpecParser::parse_hier_part`).
+@inline(always)
+priv fn parse_hier_part(data: [u8], start: u64, n: u64) -> HierParse {
+    let ui: UserinfoParse = parse_userinfo(data, start, n)
+    if !ui.ok {
+        return HierParse {
+            ok: false,
+            has_user: false,
+            user: Span.empty(),
+            has_password: false,
+            password: Span.empty(),
+            has_host: false,
+            host: Span.empty(),
+            port: .None,
+            path: Span.empty(),
+            next_pos: start,
+        }
+    }
+
+    let pos: u64 = ui.next_pos
+    let has_user: bool = ui.has_user
+    let user: Span = ui.user
+    let has_password: bool = ui.has_password
+    let password: Span = ui.password
+    let has_host: bool = false
+    let host: Span = Span.empty()
+    let port: Option<u16> = .None
+
+    // Lookahead for Windows drive-letter path (`<reg_name_no_backslash>:\`).
+    let win_end: u64 = scan_reg_name_no_backslash(data, pos, n)
+    let is_windows_path: bool = win_end + 2u64 <= n
+        && data[win_end] == 0x3Au8
+        && data[win_end + 1u64] == 0x5Cu8
+
+    if is_windows_path {
+        // Matches `spec.rs:203`: returns `UrlAuthority::default()` at current `pos`.
+        has_user = false
+        user = Span.empty()
+        has_password = false
+        password = Span.empty()
+    } else {
+        // Host parser: `reg_name_uri_chars`, non-empty, first char alphanumeric.
+        let host_end: u64 = scan_uri_class(data, pos, n, BIT_REG_NAME)
+        if host_end > pos {
+            let b0: u8 = data[pos]
+            let first_alnum: bool = if (URI_LUT[b0.to_u64()] & BIT_ALNUM) != 0u8 {
+                true
+            } else if b0 >= 0x80u8 {
+                let st: Utf8Step = decode_utf8_at(data, pos, host_end)
+                st.valid && is_non_ascii_alnum(st.cp)
+            } else {
+                false
+            }
+            if first_alnum {
+                has_host = true
+                host = Span.new(pos, host_end)
+                pos = host_end
+            }
+        }
+
+        // Optional port: `':'` followed by non-empty `reg_name` segment that parses as `u16`.
+        if pos < n && data[pos] == 0x3Au8 {
+            let port_end: u64 = scan_uri_class(data, pos + 1u64, n, BIT_REG_NAME)
+            if port_end > pos + 1u64 {
+                if parse_u16_rust(data, pos + 1u64, port_end) is .Some(p_val) {
+                    port = .Some(p_val)
+                    pos = port_end
+                }
+            }
+        }
+    }
+
+    // Path parser: `alt((path_abempty, path_rootless, path_ssh))` verified non-empty.
+    // Equivalent to maximal non-empty run of `pchar || '/'`.
+    let path_end: u64 = scan_uri_class(data, pos, n, BIT_PATH)
+    if path_end == pos {
+        return HierParse {
+            ok: false,
+            has_user: false,
+            user: Span.empty(),
+            has_password: false,
+            password: Span.empty(),
+            has_host: false,
+            host: Span.empty(),
+            port: .None,
+            path: Span.empty(),
+            next_pos: pos,
+        }
+    }
+
+    HierParse {
+        ok: true,
+        has_user: has_user,
+        user: user,
+        has_password: has_password,
+        password: password,
+        has_host: has_host,
+        host: host,
+        port: port,
+        path: Span.new(pos, path_end),
+        next_pos: path_end,
+    }
+}
+
+/// Validates an IPv4-like host ending in a numeric label according to WHATWG URL
+/// rules (`url` crate 2.5): if the final non-empty dot-separated label is numeric
+/// (decimal/octal/hex), validates that it forms a legal 1..=4-part IPv4 address.
+priv fn is_valid_special_host(data: [u8], start: u64, end: u64) -> bool {
+    if start >= end {
+        return false
+    }
+    // Trim a single trailing dot when checking the last label.
+    let eff_end: u64 = if end > start && data[end - 1u64] == 0x2Eu8 {
+        end - 1u64
+    } else {
+        end
+    }
+    if eff_end == start {
+        return true
+    }
+
+    // Find start of final dot-separated label.
+    let last_start: u64 = eff_end
+    while last_start > start && data[last_start - 1u64] != 0x2Eu8 {
+        last_start -= 1u64
+    }
+
+    // Check if last label is numeric (all digits or `0x`/`0X` hex digits).
+    let last_is_num: bool = is_whatwg_ipv4_number_syntax(data, last_start, eff_end)
+    if !last_is_num {
+        return true
+    }
+
+    // If the last label looks numeric, WHATWG requires the entire host to parse as IPv4.
+    let parts: u64 = 0u64
+    let cur: u64 = start
+    while cur < eff_end {
+        let dot: u64 = find_byte(data, cur, eff_end, 0x2Eu8)
+        if dot == cur {
+            return false
+        }
+        parts += 1u64
+        if parts > 4u64 {
+            return false
+        }
+        let .Some(val) = parse_whatwg_ipv4_part(data, cur, dot) else {
+            return false
+        }
+        if dot < eff_end {
+            // Non-final part must fit in 0..=255.
+            if val > 255u64 {
+                return false
+            }
+            cur = dot + 1u64
+        } else {
+            // Final part must fit in 256^(5 - parts) - 1.
+            let max_val: u64 = match parts {
+                1u64 => 4294967295u64,
+                2u64 => 16777215u64,
+                3u64 => 65535u64,
+                _ => 255u64,
+            }
+            if val > max_val {
+                return false
+            }
+            cur = dot
+        }
+    }
+    parts > 0u64
+}
+
+/// Returns `true` if `data[start..end]` matches WHATWG IPv4 number syntax
+/// (decimal digits, or `0x`/`0X` + hex digits).
+priv fn is_whatwg_ipv4_number_syntax(data: [u8], start: u64, end: u64) -> bool {
+    let len: u64 = end - start
+    if len == 0u64 {
+        return false
+    }
+    let i: u64 = start
+    if len >= 2u64 && data[i] == 0x30u8 && (data[i + 1u64] == 0x78u8 || data[i + 1u64] == 0x58u8) {
+        i += 2u64
+        while i < end {
+            let b: u8 = data[i]
+            let hex: bool = (b >= 0x30u8 && b <= 0x39u8)
+                || (b >= 0x41u8 && b <= 0x46u8)
+                || (b >= 0x61u8 && b <= 0x66u8)
+            if !hex {
+                return false
+            }
+            i += 1u64
+        }
+        return true
+    }
+    while i < end {
+        let b: u8 = data[i]
+        if b < 0x30u8 || b > 0x39u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Parses one WHATWG IPv4 part (decimal, octal `0...`, or hex `0x...`).
+priv fn parse_whatwg_ipv4_part(data: [u8], start: u64, end: u64) -> Option<u64> {
+    let len: u64 = end - start
+    if len == 0u64 {
+        return .None
+    }
+    let base: u64 = 10u64
+    let i: u64 = start
+    if len >= 2u64 && data[i] == 0x30u8 && (data[i + 1u64] == 0x78u8 || data[i + 1u64] == 0x58u8) {
+        base = 16u64
+        i += 2u64
+        if i == end {
+            return .Some(0u64)
+        }
+    } else if len >= 2u64 && data[i] == 0x30u8 {
+        base = 8u64
+        i += 1u64
+    }
+
+    let acc: u64 = 0u64
+    while i < end {
+        let b: u8 = data[i]
+        let digit: u64 = if b >= 0x30u8 && b <= 0x39u8 {
+            (b - 0x30u8).to_u64()
+        } else if base == 16u64 && b >= 0x41u8 && b <= 0x46u8 {
+            (b - 0x41u8 + 10u8).to_u64()
+        } else if base == 16u64 && b >= 0x61u8 && b <= 0x66u8 {
+            (b - 0x61u8 + 10u8).to_u64()
+        } else {
+            return .None
+        }
+        if digit >= base {
+            return .None
+        }
+        acc = acc * base + digit
+        if acc > 4294967295u64 {
+            return .None
+        }
+        i += 1u64
+    }
+    .Some(acc)
+}
+
+/// Validates RFC 3986 / WHATWG URL invariants corresponding to `url::Url::parse`
+/// on `url_compat_display()`, zero allocations.
+priv fn validate_url_compat(u: GitUrlRef, data: [u8]) -> bool {
+    match u.scheme_kind {
+        .None => {
+            // Only possible when `hint == Unknown` (no scheme -> invalid) or
+            // `hint == Httplike` with `user:pass@` (parsed by `url` as scheme `user:`).
+            if u.hint != .Httplike || !u.has_user || !u.has_password {
+                return false
+            }
+            let us: u64 = u.user_span.start
+            let ue: u64 = u.user_span.end
+            if us >= ue || (URI_LUT[data[us].to_u64()] & BIT_SCHEME_FIRST) == 0u8 {
+                return false
+            }
+            let i: u64 = us + 1u64
+            while i < ue {
+                if (URI_LUT[data[i].to_u64()] & BIT_SCHEME_CONT) == 0u8 {
+                    return false
+                }
+                i += 1u64
+            }
+            // Reject special schemes whose remainder lacks valid host.
+            if eq_ascii_lower(data, us, ue, "http")
+                || eq_ascii_lower(data, us, ue, "https")
+                || eq_ascii_lower(data, us, ue, "ftp")
+                || eq_ascii_lower(data, us, ue, "ws")
+                || eq_ascii_lower(data, us, ue, "wss")
+            {
+                return u.has_host && is_valid_special_host(data, u.host_span.start, u.host_span.end)
+            }
+            true
+        },
+        .File => {
+            // Step 4 already ensured no user/password/host/port and non-empty path.
+            // Check file:// host rules: if path does not start with '/' or '\\',
+            // the segment before the first '/' or '\\' is parsed as a host or Windows drive.
+            let ps: u64 = u.path_span.start
+            let pe: u64 = u.path_span.end
+            if data[ps] == 0x2Fu8 || data[ps] == 0x5Cu8 {
+                return true
+            }
+            let seg_end: u64 = ps
+            while seg_end < pe && data[seg_end] != 0x2Fu8 && data[seg_end] != 0x5Cu8 {
+                seg_end += 1u64
+            }
+            // Windows drive letter like `c:` is valid in `file://c:\...`.
+            if seg_end - ps == 2u64
+                && (URI_LUT[data[ps].to_u64()] & BIT_SCHEME_FIRST) != 0u8
+                && data[ps + 1u64] == 0x3Au8
+            {
+                return true
+            }
+            // Otherwise, ':' is illegal in a file:// host segment.
+            let k: u64 = ps
+            while k < seg_end {
+                if data[k] == 0x3Au8 {
+                    return false
+                }
+                k += 1u64
+            }
+            true
+        },
+        .Ssh => {
+            // Non-special scheme `ssh://`.
+            if !u.has_host {
+                // `ssh://user@/path` or `ssh://:22/path` -> EmptyHost.
+                if u.has_user || u.has_password || u.port is .Some(_) {
+                    return false
+                }
+            } else {
+                // Backslash is a forbidden host code point in non-special schemes.
+                if find_byte(data, u.host_span.start, u.host_span.end, 0x5Cu8) < u.host_span.end {
+                    return false
+                }
+            }
+            true
+        },
+        .Input(sc) => {
+            let is_special: bool = eq_ascii_lower(data, sc.start, sc.end, "http")
+                || eq_ascii_lower(data, sc.start, sc.end, "https")
+                || eq_ascii_lower(data, sc.start, sc.end, "ftp")
+                || eq_ascii_lower(data, sc.start, sc.end, "ws")
+                || eq_ascii_lower(data, sc.start, sc.end, "wss")
+            if is_special {
+                if u.has_host {
+                    // Special scheme host: backslash acts as '/', validate prefix before '\\'.
+                    let h_end: u64 = find_byte(data, u.host_span.start, u.host_span.end, 0x5Cu8)
+                    return is_valid_special_host(data, u.host_span.start, h_end)
+                }
+                // No host parsed: if user/password/port present, WHATWG rejects EmptyHost.
+                if u.has_user || u.has_password || u.port is .Some(_) {
+                    return false
+                }
+                // For `https:///...`, WHATWG skips leading '/'/'\\' and requires a non-empty host.
+                let p: u64 = u.path_span.start
+                let pe: u64 = u.path_span.end
+                while p < pe && (data[p] == 0x2Fu8 || data[p] == 0x5Cu8) {
+                    p += 1u64
+                }
+                if p >= pe {
+                    return false
+                }
+                let h_end: u64 = p
+                while h_end < pe && data[h_end] != 0x2Fu8 && data[h_end] != 0x5Cu8 {
+                    h_end += 1u64
+                }
+                return is_valid_special_host(data, p, h_end)
+            }
+
+            // Non-special scheme (`git`, `ftps`, `foo`, etc.).
+            if !u.has_host {
+                if u.has_user || u.has_password || u.port is .Some(_) {
+                    return false
+                }
+            } else {
+                if find_byte(data, u.host_span.start, u.host_span.end, 0x5Cu8) < u.host_span.end {
+                    return false
+                }
+            }
+            true
+        },
+    }
+}
+
+/// Validates raw bytes in `data[start..n]` contain valid UTF-8 whenever
+/// non-ASCII bytes are present.
+priv fn validate_utf8_range(data: [u8], start: u64, n: u64) -> bool {
+    let i: u64 = start
+    while i < n {
+        if data[i] >= 0x80u8 {
+            let st: Utf8Step = decode_utf8_at(data, i, n)
+            if !st.valid {
+                return false
+            }
+            i += st.width
+        } else {
+            i += 1u64
+        }
+    }
+    true
+}
+
+/// Parses a Git URL directly from a raw `[u8]` byte slice with **zero heap
+/// allocations**, returning a stack-only `GitUrlRef`.
+///
+/// Matches `git-url-parse 0.6.0`'s `GitUrl::parse` semantics across all schemes,
+/// SCP forms, local paths, and error variants.
+pub fn parse_bytes(data: [u8]) -> GitUrlRef fails { GitUrlParseError } {
+    let n: u64 = data.len()
+
+    let sc: SchemeParse = parse_scheme(data, n)
+    let hp: HierParse = parse_hier_part(data, sc.next_pos, n)
+
+    // Guarantee `FoundNullBytes` has highest priority even when a NUL byte
+    // appears after the parsed path or after a parse error.
+    // All bytes in `0..hp.next_pos` are already proven non-NUL and valid UTF-8
+    // by the LUT / UTF-8 scanner, so only the unconsumed tail needs checking.
+    if !hp.ok {
+        if contains_nul(data, 0u64, n) {
+            fail .FoundNullBytes
+        }
+        if !validate_utf8_range(data, 0u64, n) {
+            fail .UnexpectedError
+        }
+        fail .InvalidPathEmpty
+    }
+
+    if hp.next_pos < n {
+        if contains_nul(data, hp.next_pos, n) {
+            fail .FoundNullBytes
+        }
+        if !validate_utf8_range(data, hp.next_pos, n) {
+            fail .UnexpectedError
+        }
+    }
+
+    let print_scheme: bool = sc.has_scheme
+
+    let hint: GitUrlParseHint = if sc.has_scheme {
+        if contains_ssh_bytes(data, sc.span.start, sc.span.end) {
+            .Sshlike
+        } else if eq_ascii_lower(data, sc.span.start, sc.span.end, "file") {
+            .Filelike
+        } else {
+            .Httplike
+        }
+    } else if !hp.has_user
+        && !hp.has_password
+        && !hp.has_host
+        && hp.port is .None
+        && !hp.path.is_empty()
+    {
+        .Filelike
+    } else if hp.has_user && hp.has_password {
+        .Httplike
+    } else if !hp.path.is_empty() && data[hp.path.start] == 0x3Au8 {
+        .Sshlike
+    } else {
+        .Unknown
+    }
+
+    let scheme_kind: SchemeKind = if sc.has_scheme {
+        .Input(sc.span)
+    } else {
+        .None
+    }
+    let path_span: Span = hp.path
+
+    if hint == .Sshlike {
+        scheme_kind = .Ssh
+        if !path_span.is_empty() {
+            // Upstream does `&path[1..]`. For ASCII lead byte (always ':' or '/' on
+            // valid SSH URLs), strip 1 byte; for non-ASCII, strip first UTF-8 scalar
+            // so slicing never traps on a UTF-8 boundary.
+            let step: Utf8Step = decode_utf8_at(data, path_span.start, path_span.end)
+            let adv: u64 = if step.valid && step.width > 0u64 { step.width } else { 1u64 }
+            let new_start: u64 = path_span.start + adv
+            path_span = if new_start <= path_span.end {
+                Span.new(new_start, path_span.end)
+            } else {
+                Span.new(path_span.end, path_span.end)
+            }
+        }
+    } else if hint == .Filelike {
+        scheme_kind = .File
+    }
+
+    let res: GitUrlRef = GitUrlRef {
+        scheme_kind: scheme_kind,
+        has_user: hp.has_user,
+        user_span: hp.user,
+        has_password: hp.has_password,
+        password_span: hp.password,
+        has_host: hp.has_host,
+        host_span: hp.host,
+        port: hp.port,
+        path_span: path_span,
+        print_scheme: print_scheme,
+        hint: hint,
+    }
+
+    // Validation steps (exact order of upstream `GitUrl::is_valid`).
+    if res.path_span.is_empty() {
+        fail .InvalidPathEmpty
+    }
+
+    if res.hint != .Sshlike && data[res.path_span.start] == 0x3Au8 {
+        fail .InvalidPortNumber
+    }
+
+    if res.hint != .Httplike && res.has_password {
+        fail .InvalidPasswordUnsupported
+    }
+
+    if res.hint == .Filelike
+        && (res.has_user || res.has_password || res.has_host || res.port is .Some(_))
+    {
+        fail .InvalidFilePattern
+    }
+
+    if !validate_url_compat(res, data) {
+        fail .UrlParseError
+    }
+
+    res
+}
+
+/// Parses a Git URL from a `str` with **zero heap allocations**, returning a
+/// borrowed `GitUrlRef`.
+@inline(always)
+pub fn parse_ref(input: str) -> GitUrlRef fails { GitUrlParseError } {
+    parse_bytes(input)?
+}
+
+/// Parses a Git URL into an owned `GitUrl` (matching `git_url_parse::GitUrl::parse`).
+pub fn GitUrl.parse(input: str) -> GitUrl fails { GitUrlParseError } {
+    let r: GitUrlRef = parse_bytes(input)?
+    r.to_owned(input)
+}
+
+/// Top-level convenience wrapper for `GitUrl.parse`.
+@inline(always)
+pub fn parse(input: str) -> GitUrl fails { GitUrlParseError } {
+    GitUrl.parse(input)?
+}
+
+/// Normalizes a Git URL into an RFC 3986 / WHATWG URL string (e.g.,
+/// `git@github.com:owner/repo.git` -> `ssh://git@github.com/owner/repo.git`),
+/// matching `git-url-parse 0.6.0`'s `GitUrl::parse_to_url`.
+pub fn GitUrl.parse_to_url(input: str) -> str fails { GitUrlParseError } {
+    let r: GitUrlRef = parse_bytes(input)?
+    r.to_url_str(input)
+}
+
+/// Top-level alias for `GitUrl.parse_to_url`.
+@inline(always)
+pub fn normalize_url(input: str) -> str fails { GitUrlParseError } {
+    GitUrl.parse_to_url(input)?
+}
+
+/// Parses `input` and returns its printable form with authentication removed.
+pub fn trim_auth(input: str) -> str fails { GitUrlParseError } {
+    let r: GitUrlRef = parse_bytes(input)?
+    r.trim_auth().to_str(input)
+}

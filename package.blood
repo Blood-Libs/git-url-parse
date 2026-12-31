@@ -1,0 +1,15 @@
+/// Pure Blood zero-allocation Git URL parser, normalizer, and hosting provider
+/// extractor with semantic parity against `git-url-parse 0.6.0` (RFC 3986
+/// adaptation for Git transport URLs: HTTPS, HTTP, SSH, SCP-like, `git+ssh://`,
+/// `ssh+git://`, `git://`, short `git:`, FTP/FTPS, `file://`, local Unix and
+/// Windows paths, authentication trimming, RFC 3986 / WHATWG URL normalization,
+/// and Generic/GitHub/Bitbucket, GitLab with nested subgroups, and Azure DevOps
+/// provider extraction).
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "git_url_parse"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

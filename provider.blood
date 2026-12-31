@@ -1,0 +1,701 @@
+/// Hosting provider metadata extractors with full parity against
+/// `git-url-parse 0.6.0` (`GenericProvider`, `GitLabProvider`,
+/// `AzureDevOpsProvider`) plus zero-allocation borrowed `*Ref` counterparts and
+/// host-based `ProviderKind` detection.
+namespace git_url_parse
+
+// ---------------------------------------------------------------------------
+// Generic Provider (`owner/repo`, GitHub / Bitbucket / Codeberg / Gitea)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation borrowed generic Git repository info (`owner/repo`).
+@derive(Copy, Eq, Hash, Show)
+pub struct GenericProviderRef {
+    pub owner_span: Span
+    pub repo_span: Span
+}
+
+/// Returns the owner byte slice (zero allocations).
+@inline(always)
+pub fn GenericProviderRef.owner_bytes(p: GenericProviderRef, data: [u8]) -> [u8] {
+    data[p.owner_span.start..p.owner_span.end]
+}
+
+/// Returns the repository name byte slice (zero allocations).
+@inline(always)
+pub fn GenericProviderRef.repo_bytes(p: GenericProviderRef, data: [u8]) -> [u8] {
+    data[p.repo_span.start..p.repo_span.end]
+}
+
+/// Returns the owner `view str` (zero allocations).
+@inline(always)
+pub fn GenericProviderRef.owner_view(p: GenericProviderRef, input: str) -> view str {
+    input[p.owner_span.start..p.owner_span.end]
+}
+
+/// Returns the repository name `view str` (zero allocations).
+@inline(always)
+pub fn GenericProviderRef.repo_view(p: GenericProviderRef, input: str) -> view str {
+    input[p.repo_span.start..p.repo_span.end]
+}
+
+/// Writes `{owner}/{repo}` into `out` without intermediate allocations.
+pub fn GenericProviderRef.fullname_into(p: GenericProviderRef, data: [u8], mut out: std.bytes.Bytes) {
+    out.push_bytes(data[p.owner_span.start..p.owner_span.end])
+    out.push_byte(0x2Fu8)
+    out.push_bytes(data[p.repo_span.start..p.repo_span.end])
+}
+
+/// Materializes an owned `GenericProvider`.
+pub fn GenericProviderRef.to_owned(p: GenericProviderRef, input: str) -> GenericProvider {
+    GenericProvider {
+        owner: p.owner_span.to_owned(input),
+        repo: p.repo_span.to_owned(input),
+    }
+}
+
+/// Parses a `GenericProviderRef` directly from `data[start..end]`, matching
+/// upstream `GenericProvider::parse_path`.
+pub fn parse_generic_path(data: [u8], start: u64, end: u64) -> GenericProviderRef fails { GitUrlParseError } {
+    let p: u64 = start
+    if p < end && data[p] == 0x2Fu8 {
+        p += 1u64
+    }
+
+    let slash: u64 = find_byte(data, p, end, 0x2Fu8)
+    if slash == end || slash == p {
+        fail .NomParseError
+    }
+    let owner: Span = Span.new(p, slash)
+    let rest: u64 = slash + 1u64
+
+    if ends_with_dot_git(data, p, end) {
+        let dot_git: u64 = find_dot_git(data, rest, end)
+        if dot_git == end {
+            fail .NomParseError
+        }
+        return GenericProviderRef {
+            owner_span: owner,
+            repo_span: Span.new(rest, dot_git),
+        }
+    }
+
+    let repo_end: u64 = find_byte(data, rest, end, 0x2Fu8)
+    if repo_end == rest {
+        fail .NomParseError
+    }
+    GenericProviderRef {
+        owner_span: owner,
+        repo_span: Span.new(rest, repo_end),
+    }
+}
+
+/// Extracts `GenericProviderRef` from a parsed `GitUrlRef` with zero allocations.
+pub fn GitUrlRef.generic_provider(u: GitUrlRef, data: [u8]) -> GenericProviderRef fails { GitUrlParseError } {
+    if u.hint == .Filelike {
+        fail .ProviderUnsupported
+    }
+    parse_generic_path(data, u.path_span.start, u.path_span.end)?
+}
+
+/// Owned generic Git provider metadata (`owner/repo`), matching
+/// `git_url_parse::types::provider::GenericProvider`.
+@derive(Eq, Hash, Show)
+pub struct GenericProvider {
+    /// Repository owner / user / organization.
+    pub owner: str
+    /// Repository name (without `.git` suffix).
+    pub repo: str
+}
+
+/// Returns `"{owner}/{repo}"`.
+pub fn GenericProvider.fullname(p: GenericProvider) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(p.owner.len() + p.repo.len() + 1u64)
+    out.push_str(p.owner)
+    out.push_byte(0x2Fu8)
+    out.push_str(p.repo)
+    out.to_str() ?? ""
+}
+
+/// Extracts `GenericProvider` from an owned `GitUrl`.
+pub fn GenericProvider.from_git_url(u: GitUrl) -> GenericProvider fails { GitUrlParseError } {
+    if u.hint == .Filelike {
+        fail .ProviderUnsupported
+    }
+    let b: [u8] = u.path
+    let r: GenericProviderRef = parse_generic_path(b, 0u64, b.len())?
+    r.to_owned(u.path)
+}
+
+/// Convenience method: extracts `GenericProvider` from `GitUrl`.
+@inline(always)
+pub fn GitUrl.generic_provider(u: GitUrl) -> GenericProvider fails { GitUrlParseError } {
+    GenericProvider.from_git_url(u)?
+}
+
+// ---------------------------------------------------------------------------
+// GitLab Provider (`owner/[subgroups.../]/repo`)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation borrowed GitLab repository metadata supporting arbitrarily
+/// nested subgroups (`owner/sg1/sg2/.../repo`).
+@derive(Copy, Eq, Hash, Show)
+pub struct GitLabProviderRef {
+    pub owner_span: Span
+    pub subgroups_span: Span
+    pub subgroup_count: u64
+    pub repo_span: Span
+}
+
+/// Returns the top-level group/owner bytes (zero allocations).
+@inline(always)
+pub fn GitLabProviderRef.owner_bytes(p: GitLabProviderRef, data: [u8]) -> [u8] {
+    data[p.owner_span.start..p.owner_span.end]
+}
+
+/// Returns the repository name bytes (zero allocations).
+@inline(always)
+pub fn GitLabProviderRef.repo_bytes(p: GitLabProviderRef, data: [u8]) -> [u8] {
+    data[p.repo_span.start..p.repo_span.end]
+}
+
+/// Returns the owner `view str` (zero allocations).
+@inline(always)
+pub fn GitLabProviderRef.owner_view(p: GitLabProviderRef, input: str) -> view str {
+    input[p.owner_span.start..p.owner_span.end]
+}
+
+/// Returns the repository name `view str` (zero allocations).
+@inline(always)
+pub fn GitLabProviderRef.repo_view(p: GitLabProviderRef, input: str) -> view str {
+    input[p.repo_span.start..p.repo_span.end]
+}
+
+/// Returns the `index`-th subgroup slice (`0`-based), or `.None` if out of range
+/// (zero heap allocations).
+pub fn GitLabProviderRef.subgroup_at(p: GitLabProviderRef, data: [u8], index: u64) -> Option<[u8]> {
+    if index >= p.subgroup_count {
+        return .None
+    }
+    let cur: u64 = p.subgroups_span.start
+    let end: u64 = p.subgroups_span.end
+    let seen: u64 = 0u64
+    while cur < end {
+        while cur < end && data[cur] == 0x2Fu8 {
+            cur += 1u64
+        }
+        if cur >= end {
+            break
+        }
+        let seg_end: u64 = find_byte(data, cur, end, 0x2Fu8)
+        if seen == index {
+            return .Some(data[cur..seg_end])
+        }
+        seen += 1u64
+        cur = seg_end
+    }
+    .None
+}
+
+/// Writes `{owner}/{subgroups...}/{repo}` (or `{owner}/{repo}`) into `out`.
+pub fn GitLabProviderRef.fullname_into(p: GitLabProviderRef, data: [u8], mut out: std.bytes.Bytes) {
+    out.push_bytes(data[p.owner_span.start..p.owner_span.end])
+    if p.subgroup_count > 0u64 {
+        let cur: u64 = p.subgroups_span.start
+        let end: u64 = p.subgroups_span.end
+        while cur < end {
+            while cur < end && data[cur] == 0x2Fu8 {
+                cur += 1u64
+            }
+            if cur >= end {
+                break
+            }
+            let seg_end: u64 = find_byte(data, cur, end, 0x2Fu8)
+            out.push_byte(0x2Fu8)
+            out.push_bytes(data[cur..seg_end])
+            cur = seg_end
+        }
+    }
+    out.push_byte(0x2Fu8)
+    out.push_bytes(data[p.repo_span.start..p.repo_span.end])
+}
+
+/// Materializes an owned `GitLabProvider`.
+pub fn GitLabProviderRef.to_owned(p: GitLabProviderRef, input: str) -> GitLabProvider {
+    let data: [u8] = input
+    let owner: str = p.owner_span.to_owned(input)
+    let repo: str = p.repo_span.to_owned(input)
+    let subgroup: Option<Vec<str>> = if p.subgroup_count > 0u64 {
+        let subs: Vec<str> = Vec.with_capacity<str>(p.subgroup_count)
+        let cur: u64 = p.subgroups_span.start
+        let end: u64 = p.subgroups_span.end
+        while cur < end {
+            while cur < end && data[cur] == 0x2Fu8 {
+                cur += 1u64
+            }
+            if cur >= end {
+                break
+            }
+            let seg_end: u64 = find_byte(data, cur, end, 0x2Fu8)
+            subs.push(input[cur..seg_end].clone())
+            cur = seg_end
+        }
+        .Some(subs)
+    } else {
+        .None
+    }
+    GitLabProvider {
+        owner: owner,
+        subgroup: subgroup,
+        repo: repo,
+    }
+}
+
+/// Parses a `GitLabProviderRef` directly from `data[start..end]` with zero
+/// heap allocations, matching upstream `GitLabProvider::parse_path`.
+pub fn parse_gitlab_path(data: [u8], start: u64, end: u64) -> GitLabProviderRef fails { GitUrlParseError } {
+    let p: u64 = start
+    if p < end && data[p] == 0x2Fu8 {
+        p += 1u64
+    }
+
+    // Matches Rust `str::trim_end_matches(".git")` (strips all repeated trailing ".git").
+    let eff_end: u64 = end
+    while ends_with_dot_git(data, p, eff_end) {
+        eff_end -= 4u64
+    }
+
+    // Single pass to locate first non-empty segment (owner), last non-empty
+    // segment (repo), and the count/bounds of intermediate subgroup segments.
+    let count: u64 = 0u64
+    let owner: Span = Span.empty()
+    let last_seg: Span = Span.empty()
+    let sub_start: u64 = 0u64
+    let prev_end: u64 = 0u64
+
+    let cur: u64 = p
+    while cur < eff_end {
+        while cur < eff_end && data[cur] == 0x2Fu8 {
+            cur += 1u64
+        }
+        if cur >= eff_end {
+            break
+        }
+        let seg_end: u64 = find_byte(data, cur, eff_end, 0x2Fu8)
+        if count == 0u64 {
+            owner = Span.new(cur, seg_end)
+        } else if count == 1u64 {
+            sub_start = cur
+            prev_end = last_seg.end
+            last_seg = Span.new(cur, seg_end)
+        } else {
+            prev_end = last_seg.end
+            last_seg = Span.new(cur, seg_end)
+        }
+        count += 1u64
+        cur = seg_end
+    }
+
+    if count < 2u64 {
+        fail .ProviderParseFail
+    }
+
+    let subgroup_count: u64 = count - 2u64
+    let subgroups_span: Span = if subgroup_count > 0u64 {
+        Span.new(sub_start, prev_end)
+    } else {
+        Span.empty()
+    }
+
+    GitLabProviderRef {
+        owner_span: owner,
+        subgroups_span: subgroups_span,
+        subgroup_count: subgroup_count,
+        repo_span: last_seg,
+    }
+}
+
+/// Extracts `GitLabProviderRef` from a parsed `GitUrlRef` with zero allocations.
+@inline(always)
+pub fn GitUrlRef.gitlab_provider(u: GitUrlRef, data: [u8]) -> GitLabProviderRef fails { GitUrlParseError } {
+    parse_gitlab_path(data, u.path_span.start, u.path_span.end)?
+}
+
+/// Owned GitLab repository metadata, matching `git_url_parse::types::provider::GitLabProvider`.
+@derive(Eq, Show)
+pub struct GitLabProvider {
+    /// Top-level owner / namespace.
+    pub owner: str
+    /// Optional nested subgroups between `owner` and `repo`.
+    pub subgroup: Option<Vec<str>>
+    /// Repository name (without `.git` suffix).
+    pub repo: str
+}
+
+/// Returns `"{owner}/{repo}"` or `"{owner}/{sg1}/{sg2}/{repo}"`.
+pub fn GitLabProvider.fullname(p: GitLabProvider) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(p.owner.len() + p.repo.len() + 16u64)
+    out.push_str(p.owner)
+    if p.subgroup is .Some(subs) {
+        let i: u64 = 0u64
+        while i < subs.len() {
+            out.push_byte(0x2Fu8)
+            out.push_str(subs[i])
+            i += 1u64
+        }
+    }
+    out.push_byte(0x2Fu8)
+    out.push_str(p.repo)
+    out.to_str() ?? ""
+}
+
+/// Extracts `GitLabProvider` from an owned `GitUrl`.
+pub fn GitLabProvider.from_git_url(u: GitUrl) -> GitLabProvider fails { GitUrlParseError } {
+    let b: [u8] = u.path
+    let r: GitLabProviderRef = parse_gitlab_path(b, 0u64, b.len())?
+    r.to_owned(u.path)
+}
+
+/// Convenience method: extracts `GitLabProvider` from `GitUrl`.
+@inline(always)
+pub fn GitUrl.gitlab_provider(u: GitUrl) -> GitLabProvider fails { GitUrlParseError } {
+    GitLabProvider.from_git_url(u)?
+}
+
+// ---------------------------------------------------------------------------
+// Azure DevOps Provider (`org/project/_git/repo` & `v3/org/project/repo`)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation borrowed Azure DevOps repository metadata (`org/project/repo`).
+@derive(Copy, Eq, Hash, Show)
+pub struct AzureDevOpsProviderRef {
+    pub org_span: Span
+    pub project_span: Span
+    pub repo_span: Span
+}
+
+/// Returns the organization byte slice (zero allocations).
+@inline(always)
+pub fn AzureDevOpsProviderRef.org_bytes(p: AzureDevOpsProviderRef, data: [u8]) -> [u8] {
+    data[p.org_span.start..p.org_span.end]
+}
+
+/// Returns the project byte slice (zero allocations).
+@inline(always)
+pub fn AzureDevOpsProviderRef.project_bytes(p: AzureDevOpsProviderRef, data: [u8]) -> [u8] {
+    data[p.project_span.start..p.project_span.end]
+}
+
+/// Returns the repository name byte slice (zero allocations).
+@inline(always)
+pub fn AzureDevOpsProviderRef.repo_bytes(p: AzureDevOpsProviderRef, data: [u8]) -> [u8] {
+    data[p.repo_span.start..p.repo_span.end]
+}
+
+/// Returns the organization `view str` (zero allocations).
+@inline(always)
+pub fn AzureDevOpsProviderRef.org_view(p: AzureDevOpsProviderRef, input: str) -> view str {
+    input[p.org_span.start..p.org_span.end]
+}
+
+/// Returns the project `view str` (zero allocations).
+@inline(always)
+pub fn AzureDevOpsProviderRef.project_view(p: AzureDevOpsProviderRef, input: str) -> view str {
+    input[p.project_span.start..p.project_span.end]
+}
+
+/// Returns the repository name `view str` (zero allocations).
+@inline(always)
+pub fn AzureDevOpsProviderRef.repo_view(p: AzureDevOpsProviderRef, input: str) -> view str {
+    input[p.repo_span.start..p.repo_span.end]
+}
+
+/// Writes `{org}/{project}/{repo}` into `out`.
+pub fn AzureDevOpsProviderRef.fullname_into(p: AzureDevOpsProviderRef, data: [u8], mut out: std.bytes.Bytes) {
+    out.push_bytes(data[p.org_span.start..p.org_span.end])
+    out.push_byte(0x2Fu8)
+    out.push_bytes(data[p.project_span.start..p.project_span.end])
+    out.push_byte(0x2Fu8)
+    out.push_bytes(data[p.repo_span.start..p.repo_span.end])
+}
+
+/// Materializes an owned `AzureDevOpsProvider`.
+pub fn AzureDevOpsProviderRef.to_owned(p: AzureDevOpsProviderRef, input: str) -> AzureDevOpsProvider {
+    AzureDevOpsProvider {
+        org: p.org_span.to_owned(input),
+        project: p.project_span.to_owned(input),
+        repo: p.repo_span.to_owned(input),
+    }
+}
+
+/// Parses an HTTP-like Azure DevOps path (`/{org}/{project}/[_git/]{repo}`),
+/// matching upstream `AzureDevOpsProvider::parse_http_path`.
+pub fn parse_azure_http_path(data: [u8], start: u64, end: u64) -> AzureDevOpsProviderRef fails { GitUrlParseError } {
+    let p: u64 = start
+    if p < end && data[p] == 0x2Fu8 {
+        p += 1u64
+    }
+
+    let s1: u64 = find_byte(data, p, end, 0x2Fu8)
+    if s1 == end || s1 == p {
+        fail .NomParseError
+    }
+    let org: Span = Span.new(p, s1)
+    p = s1 + 1u64
+
+    let s2: u64 = find_byte(data, p, end, 0x2Fu8)
+    if s2 == end || s2 == p {
+        fail .NomParseError
+    }
+    let project: Span = Span.new(p, s2)
+    p = s2 + 1u64
+
+    // Optional `"_git/"` prefix.
+    if p + 5u64 <= end
+        && data[p] == 0x5Fu8
+        && data[p + 1u64] == 0x67u8
+        && data[p + 2u64] == 0x69u8
+        && data[p + 3u64] == 0x74u8
+        && data[p + 4u64] == 0x2Fu8
+    {
+        p += 5u64
+    }
+
+    if p >= end {
+        fail .NomParseError
+    }
+
+    AzureDevOpsProviderRef {
+        org_span: org,
+        project_span: project,
+        repo_span: Span.new(p, end),
+    }
+}
+
+/// Parses an SSH-like Azure DevOps path (`[/]v3/{org}/{project}/{repo}[.git]`),
+/// matching upstream `AzureDevOpsProvider::parse_ssh_path`.
+pub fn parse_azure_ssh_path(data: [u8], start: u64, end: u64) -> AzureDevOpsProviderRef fails { GitUrlParseError } {
+    let p: u64 = start
+
+    // Optional `"/v3/"` or `take_until("/")`.
+    if p + 4u64 <= end
+        && data[p] == 0x2Fu8
+        && data[p + 1u64] == 0x76u8
+        && data[p + 2u64] == 0x33u8
+        && data[p + 3u64] == 0x2Fu8
+    {
+        p += 4u64
+    } else {
+        let first_slash: u64 = find_byte(data, p, end, 0x2Fu8)
+        if first_slash < end {
+            p = first_slash
+        }
+    }
+
+    if p < end && data[p] == 0x2Fu8 {
+        p += 1u64
+    }
+
+    let s1: u64 = find_byte(data, p, end, 0x2Fu8)
+    if s1 == end || s1 == p {
+        fail .NomParseError
+    }
+    let org: Span = Span.new(p, s1)
+    p = s1 + 1u64
+
+    let s2: u64 = find_byte(data, p, end, 0x2Fu8)
+    if s2 == end || s2 == p {
+        fail .NomParseError
+    }
+    let project: Span = Span.new(p, s2)
+    p = s2 + 1u64
+
+    // `terminated(is_not("."), opt(tag(".git")))`
+    let dot: u64 = find_byte(data, p, end, 0x2Eu8)
+    if dot == p {
+        fail .NomParseError
+    }
+
+    AzureDevOpsProviderRef {
+        org_span: org,
+        project_span: project,
+        repo_span: Span.new(p, dot),
+    }
+}
+
+/// Extracts `AzureDevOpsProviderRef` from a parsed `GitUrlRef` with zero allocations.
+pub fn GitUrlRef.azure_devops_provider(u: GitUrlRef, data: [u8]) -> AzureDevOpsProviderRef fails { GitUrlParseError } {
+    if u.hint == .Httplike {
+        parse_azure_http_path(data, u.path_span.start, u.path_span.end)?
+    } else {
+        parse_azure_ssh_path(data, u.path_span.start, u.path_span.end)?
+    }
+}
+
+/// Owned Azure DevOps repository metadata, matching
+/// `git_url_parse::types::provider::AzureDevOpsProvider`.
+@derive(Eq, Hash, Show)
+pub struct AzureDevOpsProvider {
+    /// Azure DevOps organization name.
+    pub org: str
+    /// Azure DevOps project name.
+    pub project: str
+    /// Azure DevOps repository name.
+    pub repo: str
+}
+
+/// Returns `"{org}/{project}/{repo}"`.
+pub fn AzureDevOpsProvider.fullname(p: AzureDevOpsProvider) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
+        p.org.len() + p.project.len() + p.repo.len() + 2u64,
+    )
+    out.push_str(p.org)
+    out.push_byte(0x2Fu8)
+    out.push_str(p.project)
+    out.push_byte(0x2Fu8)
+    out.push_str(p.repo)
+    out.to_str() ?? ""
+}
+
+/// Extracts `AzureDevOpsProvider` from an owned `GitUrl`.
+pub fn AzureDevOpsProvider.from_git_url(u: GitUrl) -> AzureDevOpsProvider fails { GitUrlParseError } {
+    let b: [u8] = u.path
+    let r: AzureDevOpsProviderRef = if u.hint == .Httplike {
+        parse_azure_http_path(b, 0u64, b.len())?
+    } else {
+        parse_azure_ssh_path(b, 0u64, b.len())?
+    }
+    r.to_owned(u.path)
+}
+
+/// Convenience method: extracts `AzureDevOpsProvider` from `GitUrl`.
+@inline(always)
+pub fn GitUrl.azure_devops_provider(u: GitUrl) -> AzureDevOpsProvider fails { GitUrlParseError } {
+    AzureDevOpsProvider.from_git_url(u)?
+}
+
+// ---------------------------------------------------------------------------
+// Custom Provider Extension Trait (`GitProvider`)
+// ---------------------------------------------------------------------------
+
+/// Trait for extracting provider-specific metadata from a parsed `GitUrl`,
+/// mirroring upstream `git_url_parse::types::provider::GitProvider`.
+pub trait GitProvider {
+    /// Extracts provider metadata from `url`.
+    fn from_git_url(url: GitUrl) -> Self fails { GitUrlParseError }
+}
+
+impl GitProvider for GenericProvider {
+    fn from_git_url(url: GitUrl) -> GenericProvider fails { GitUrlParseError } {
+        GenericProvider.from_git_url(url)?
+    }
+}
+
+impl GitProvider for GitLabProvider {
+    fn from_git_url(url: GitUrl) -> GitLabProvider fails { GitUrlParseError } {
+        GitLabProvider.from_git_url(url)?
+    }
+}
+
+impl GitProvider for AzureDevOpsProvider {
+    fn from_git_url(url: GitUrl) -> AzureDevOpsProvider fails { GitUrlParseError } {
+        AzureDevOpsProvider.from_git_url(url)?
+    }
+}
+
+/// Generic provider extractor mirroring `GitUrl::provider_info::<P>()`.
+@inline(always)
+pub fn GitUrl.provider_info<P: GitProvider>(u: GitUrl) -> P fails { GitUrlParseError } {
+    P.from_git_url(u)?
+}
+
+// ---------------------------------------------------------------------------
+// Host-Based Provider Detection Helper
+// ---------------------------------------------------------------------------
+
+/// Well-known Git hosting provider classification detected from host/hint.
+@derive(Copy, Eq, Hash, Show)
+pub enum ProviderKind {
+    /// `github.com` (or `*.github.com`)
+    GitHub
+    /// `gitlab.com` (or `*.gitlab.com`)
+    GitLab
+    /// `bitbucket.org` (or `*.bitbucket.org`)
+    Bitbucket
+    /// `dev.azure.com`, `ssh.dev.azure.com`, or `*.visualstudio.com`
+    AzureDevOps
+    /// Any other remote Git host (Codeberg, Gitea, self-hosted, etc.)
+    Generic
+    /// Local filesystem repository (`Filelike`)
+    LocalFile
+}
+
+/// Checks whether `data[start..end]` equals `suffix` or ends with `.{suffix}`
+/// (case-insensitive ASCII).
+priv fn host_matches_domain(data: [u8], start: u64, end: u64, suffix: str) -> bool {
+    let target: [u8] = suffix
+    let hlen: u64 = end - start
+    let tlen: u64 = target.len()
+    if hlen < tlen {
+        return false
+    }
+    let off: u64 = end - tlen
+    if hlen > tlen && data[off - 1u64] != 0x2Eu8 {
+        return false
+    }
+    eq_ascii_lower(data, off, end, suffix)
+}
+
+/// Detects the likely Git hosting provider from a parsed `GitUrlRef` (zero allocations).
+pub fn detect_provider_ref(u: GitUrlRef, data: [u8]) -> ProviderKind {
+    if u.hint == .Filelike {
+        return .LocalFile
+    }
+    if !u.has_host {
+        return .Generic
+    }
+    let hs: u64 = u.host_span.start
+    let he: u64 = u.host_span.end
+    if host_matches_domain(data, hs, he, "github.com") {
+        return .GitHub
+    }
+    if host_matches_domain(data, hs, he, "gitlab.com") {
+        return .GitLab
+    }
+    if host_matches_domain(data, hs, he, "bitbucket.org") {
+        return .Bitbucket
+    }
+    if host_matches_domain(data, hs, he, "dev.azure.com")
+        || host_matches_domain(data, hs, he, "visualstudio.com")
+    {
+        return .AzureDevOps
+    }
+    .Generic
+}
+
+/// Detects the likely Git hosting provider from an owned `GitUrl`.
+pub fn detect_provider(u: GitUrl) -> ProviderKind {
+    if u.hint == .Filelike {
+        return .LocalFile
+    }
+    let .Some(h) = u.host else {
+        return .Generic
+    }
+    let b: [u8] = h
+    let n: u64 = b.len()
+    if host_matches_domain(b, 0u64, n, "github.com") {
+        return .GitHub
+    }
+    if host_matches_domain(b, 0u64, n, "gitlab.com") {
+        return .GitLab
+    }
+    if host_matches_domain(b, 0u64, n, "bitbucket.org") {
+        return .Bitbucket
+    }
+    if host_matches_domain(b, 0u64, n, "dev.azure.com")
+        || host_matches_domain(b, 0u64, n, "visualstudio.com")
+    {
+        return .AzureDevOps
+    }
+    .Generic
+}

@@ -1,0 +1,631 @@
+/// Core types for `git_url_parse`: `Span`, `SchemeKind`, `Scheme`,
+/// `GitUrlParseHint`, `GitUrlParseError`, zero-allocation `GitUrlRef`, and
+/// owned `GitUrl`.
+///
+/// Matches `git-url-parse 0.6.0` (`tjtelan/git-url-parse-rs`) field semantics,
+/// error variants, display formatting, and auth trimming.
+namespace git_url_parse
+
+// ---------------------------------------------------------------------------
+// Byte Span (Zero-Allocation Borrowed Slice Bounds)
+// ---------------------------------------------------------------------------
+
+/// Half-open byte range `[start, end)` referencing an input `[u8]` or `str`.
+@derive(Copy, Eq, Hash, Show)
+pub struct Span {
+    pub start: u64
+    pub end: u64
+}
+
+/// Constructs an empty zero-length span at offset `0`.
+@inline(always)
+pub fn Span.empty() -> Span {
+    Span { start: 0u64, end: 0u64 }
+}
+
+/// Constructs a span `[start, end)`.
+@inline(always)
+pub fn Span.new(start: u64, end: u64) -> Span {
+    Span { start: start, end: end }
+}
+
+/// Byte length of the span.
+@inline(always)
+pub fn Span.len(s: Span) -> u64 {
+    if s.end >= s.start { s.end - s.start } else { 0u64 }
+}
+
+/// Returns `true` if the span has zero length.
+@inline(always)
+pub fn Span.is_empty(s: Span) -> bool {
+    s.end <= s.start
+}
+
+/// Borrows the corresponding sub-slice of `data` (zero heap allocations).
+@inline(always)
+pub fn Span.slice(s: Span, data: [u8]) -> [u8] {
+    data[s.start..s.end]
+}
+
+/// Borrows the corresponding `view str` slice of `input` (zero heap allocations).
+@inline(always)
+pub fn Span.view_str(s: Span, input: str) -> view str {
+    input[s.start..s.end]
+}
+
+/// Materializes an owned `str` copy from `input`.
+@inline(always)
+pub fn Span.to_owned(s: Span, input: str) -> str {
+    input[s.start..s.end].clone()
+}
+
+// ---------------------------------------------------------------------------
+// Error Type (Zero Heap Allocations)
+// ---------------------------------------------------------------------------
+
+/// Error returned when parsing a Git URL or extracting provider info fails.
+///
+/// Covers all 10 error variants of `git-url-parse 0.6.0`'s `GitUrlParseError`.
+@derive(Copy, Eq, Hash, Show)
+pub enum GitUrlParseError {
+    /// Final RFC 3986 / WHATWG URL validation failed (upstream `UrlParseError`).
+    UrlParseError
+    /// Grammar / provider path parsing failed (upstream `NomParseError`).
+    NomParseError
+    /// Git URL must contain a non-empty path.
+    InvalidPathEmpty
+    /// Invalid port number detected (non-numeric or out of `u16` range).
+    InvalidPortNumber
+    /// Password userinfo is only supported in HTTP-like URLs.
+    InvalidPasswordUnsupported
+    /// File-like URLs may only contain scheme and/or path.
+    InvalidFilePattern
+    /// The parsed `GitUrl` is not supported by the requested provider.
+    ProviderUnsupported
+    /// Detected NUL (`\0`) bytes within the input URL.
+    FoundNullBytes
+    /// Failed to extract provider-specific repository metadata from the path.
+    ProviderParseFail
+    /// Unexpected parsing error (e.g., invalid UTF-8 in raw byte input).
+    UnexpectedError
+}
+
+/// Stable numeric discriminant (`0..=9`) matching `git-url-parse 0.6.0` variant order.
+@inline(always)
+pub fn GitUrlParseError.code(err: GitUrlParseError) -> u64 {
+    match err {
+        .UrlParseError => 0u64,
+        .NomParseError => 1u64,
+        .InvalidPathEmpty => 2u64,
+        .InvalidPortNumber => 3u64,
+        .InvalidPasswordUnsupported => 4u64,
+        .InvalidFilePattern => 5u64,
+        .ProviderUnsupported => 6u64,
+        .FoundNullBytes => 7u64,
+        .ProviderParseFail => 8u64,
+        .UnexpectedError => 9u64,
+    }
+}
+
+/// Human-readable message matching `git-url-parse 0.6.0`'s `Display` output.
+pub fn GitUrlParseError.to_str(err: GitUrlParseError) -> str {
+    match err {
+        .UrlParseError => "Error from URL validation",
+        .NomParseError => "URL grammar parse error",
+        .InvalidPathEmpty => "Git Url must have a path",
+        .InvalidPortNumber => "Invalid port number",
+        .InvalidPasswordUnsupported => "Password only supported by httplike urls",
+        .InvalidFilePattern => "Filelike urls expect only scheme and/or path",
+        .ProviderUnsupported => "GitUrl not supported by provider",
+        .FoundNullBytes => "Found null bytes within input url before parsing",
+        .ProviderParseFail => "Provider info parse failed",
+        .UnexpectedError => "Unexpected error occurred during parsing",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parse Hint & Scheme Classification
+// ---------------------------------------------------------------------------
+
+/// URL category derived during parsing, governing printing, validation, and
+/// provider path parsing (exact match to upstream `GitUrlParseHint`).
+@derive(Copy, Eq, Hash, Show)
+pub enum GitUrlParseHint {
+    /// Default / unrecognized URL pattern.
+    Unknown
+    /// Scheme contains `"ssh"`, or SCP-style `:` separates host and path.
+    Sshlike
+    /// `file://` scheme, or local Unix/Windows filesystem path.
+    Filelike
+    /// Default network scheme (`http`, `https`, `git`, `ftp`, `ftps`, etc.).
+    Httplike
+}
+
+/// Stable numeric code (`0..=3`) for `GitUrlParseHint`.
+@inline(always)
+pub fn GitUrlParseHint.code(h: GitUrlParseHint) -> u64 {
+    match h {
+        .Unknown => 0u64,
+        .Sshlike => 1u64,
+        .Filelike => 2u64,
+        .Httplike => 3u64,
+    }
+}
+
+/// Human-readable label for `GitUrlParseHint`.
+pub fn GitUrlParseHint.to_str(h: GitUrlParseHint) -> str {
+    match h {
+        .Unknown => "unknown",
+        .Sshlike => "sshlike",
+        .Filelike => "filelike",
+        .Httplike => "httplike",
+    }
+}
+
+/// Zero-allocation representation of the effective scheme inside `GitUrlRef`.
+///
+/// Keeps `GitUrlRef` completely stack-only with zero heap allocations even when
+/// `"ssh"` or `"file"` is synthesized for schemeless SCP/local inputs.
+@derive(Copy, Eq, Hash, Show)
+pub enum SchemeKind {
+    /// No scheme set.
+    None
+    /// Normalized `"ssh"` scheme (explicit `ssh://`, `git+ssh://`, `ssh+git://`, or SCP `host:path`).
+    Ssh
+    /// Normalized `"file"` scheme (explicit `file://` or local path).
+    File
+    /// Literal scheme slice located in the input buffer.
+    Input(Span)
+}
+
+/// High-level Git transport scheme classification helper.
+@derive(Copy, Eq, Hash, Show)
+pub enum Scheme {
+    /// `https`
+    Https
+    /// `http`
+    Http
+    /// `ssh` (including normalized `git+ssh` / `ssh+git` / SCP)
+    Ssh
+    /// `git` (including short `git:`)
+    Git
+    /// `file` (including local paths)
+    File
+    /// `ftp`
+    Ftp
+    /// `ftps`
+    Ftps
+    /// Any other syntactically valid RFC 3986 scheme.
+    Custom
+    /// No scheme present.
+    Unspecified
+}
+
+/// Classifies a scheme byte slice into a `Scheme` enum variant.
+pub fn Scheme.from_bytes(b: [u8]) -> Scheme {
+    let n: u64 = b.len()
+    if n == 0u64 {
+        return .Unspecified
+    }
+    if eq_ascii_lower(b, 0u64, n, "https") {
+        return .Https
+    }
+    if eq_ascii_lower(b, 0u64, n, "http") {
+        return .Http
+    }
+    if eq_ascii_lower(b, 0u64, n, "ssh") {
+        return .Ssh
+    }
+    if eq_ascii_lower(b, 0u64, n, "git") {
+        return .Git
+    }
+    if eq_ascii_lower(b, 0u64, n, "file") {
+        return .File
+    }
+    if eq_ascii_lower(b, 0u64, n, "ftp") {
+        return .Ftp
+    }
+    if eq_ascii_lower(b, 0u64, n, "ftps") {
+        return .Ftps
+    }
+    .Custom
+}
+
+/// Returns the canonical lowercase name for known schemes.
+pub fn Scheme.to_str(s: Scheme) -> str {
+    match s {
+        .Https => "https",
+        .Http => "http",
+        .Ssh => "ssh",
+        .Git => "git",
+        .File => "file",
+        .Ftp => "ftp",
+        .Ftps => "ftps",
+        .Custom => "custom",
+        .Unspecified => "",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Borrowed GitUrlRef
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation parsed Git URL referencing spans within the caller's input.
+///
+/// Stack-only (borrowed by default in Blood), verified at `0` heap allocations
+/// via `@budget(max_heap_allocs: 0)`.
+@derive(Eq, Hash, Show)
+pub struct GitUrlRef {
+    pub scheme_kind: SchemeKind
+    pub has_user: bool
+    pub user_span: Span
+    pub has_password: bool
+    pub password_span: Span
+    pub has_host: bool
+    pub host_span: Span
+    pub port: Option<u16>
+    pub path_span: Span
+    pub print_scheme: bool
+    pub hint: GitUrlParseHint
+}
+
+/// Returns the scheme bytes (zero allocations).
+@inline(always)
+pub fn GitUrlRef.scheme_bytes(u: GitUrlRef, data: [u8]) -> Option<[u8]> {
+    match u.scheme_kind {
+        .None => .None,
+        .Ssh => .Some("ssh"),
+        .File => .Some("file"),
+        .Input(sp) => .Some(data[sp.start..sp.end]),
+    }
+}
+
+/// Returns the scheme as a borrowed `view str` (zero allocations).
+@inline(always)
+pub fn GitUrlRef.scheme_view(u: GitUrlRef, input: str) -> Option<view str> {
+    match u.scheme_kind {
+        .None => .None,
+        .Ssh => .Some("ssh"),
+        .File => .Some("file"),
+        .Input(sp) => .Some(input[sp.start..sp.end]),
+    }
+}
+
+/// Classifies the parsed scheme into a `Scheme` enum variant.
+@inline(always)
+pub fn GitUrlRef.scheme_class(u: GitUrlRef, data: [u8]) -> Scheme {
+    match u.scheme_kind {
+        .None => .Unspecified,
+        .Ssh => .Ssh,
+        .File => .File,
+        .Input(sp) => Scheme.from_bytes(data[sp.start..sp.end]),
+    }
+}
+
+/// Returns the username bytes, if present (zero allocations).
+@inline(always)
+pub fn GitUrlRef.user_bytes(u: GitUrlRef, data: [u8]) -> Option<[u8]> {
+    if u.has_user { .Some(data[u.user_span.start..u.user_span.end]) } else { .None }
+}
+
+/// Returns the username as a borrowed `view str`, if present (zero allocations).
+@inline(always)
+pub fn GitUrlRef.user_view(u: GitUrlRef, input: str) -> Option<view str> {
+    if u.has_user { .Some(input[u.user_span.start..u.user_span.end]) } else { .None }
+}
+
+/// Returns the password / token bytes, if present (zero allocations).
+@inline(always)
+pub fn GitUrlRef.password_bytes(u: GitUrlRef, data: [u8]) -> Option<[u8]> {
+    if u.has_password { .Some(data[u.password_span.start..u.password_span.end]) } else { .None }
+}
+
+/// Returns the password / token as a borrowed `view str`, if present (zero allocations).
+@inline(always)
+pub fn GitUrlRef.password_view(u: GitUrlRef, input: str) -> Option<view str> {
+    if u.has_password { .Some(input[u.password_span.start..u.password_span.end]) } else { .None }
+}
+
+/// Returns the hostname / IP bytes, if present (zero allocations).
+@inline(always)
+pub fn GitUrlRef.host_bytes(u: GitUrlRef, data: [u8]) -> Option<[u8]> {
+    if u.has_host { .Some(data[u.host_span.start..u.host_span.end]) } else { .None }
+}
+
+/// Returns the hostname / IP as a borrowed `view str`, if present (zero allocations).
+@inline(always)
+pub fn GitUrlRef.host_view(u: GitUrlRef, input: str) -> Option<view str> {
+    if u.has_host { .Some(input[u.host_span.start..u.host_span.end]) } else { .None }
+}
+
+/// Returns the parsed TCP port number, if specified.
+@inline(always)
+pub fn GitUrlRef.port_num(u: GitUrlRef) -> Option<u16> {
+    u.port
+}
+
+/// Returns the repository path bytes (zero allocations).
+@inline(always)
+pub fn GitUrlRef.path_bytes(u: GitUrlRef, data: [u8]) -> [u8] {
+    data[u.path_span.start..u.path_span.end]
+}
+
+/// Returns the repository path as a borrowed `view str` (zero allocations).
+@inline(always)
+pub fn GitUrlRef.path_view(u: GitUrlRef, input: str) -> view str {
+    input[u.path_span.start..u.path_span.end]
+}
+
+/// Returns `true` if the path ends with `.git` (zero allocations).
+@inline(always)
+pub fn GitUrlRef.has_git_suffix(u: GitUrlRef, data: [u8]) -> bool {
+    ends_with_dot_git(data, u.path_span.start, u.path_span.end)
+}
+
+/// Returns a copy of `u` with all authentication (`user` and `password`) removed
+/// (zero heap allocations).
+@inline(always)
+pub fn GitUrlRef.trim_auth(u: GitUrlRef) -> GitUrlRef {
+    GitUrlRef {
+        scheme_kind: u.scheme_kind,
+        has_user: false,
+        user_span: Span.empty(),
+        has_password: false,
+        password_span: Span.empty(),
+        has_host: u.has_host,
+        host_span: u.host_span,
+        port: u.port,
+        path_span: u.path_span,
+        print_scheme: u.print_scheme,
+        hint: u.hint,
+    }
+}
+
+/// Materializes an owned `GitUrl` from a zero-allocation `GitUrlRef`.
+pub fn GitUrlRef.to_owned(u: GitUrlRef, input: str) -> GitUrl {
+    let scheme: Option<str> = match u.scheme_kind {
+        .None => .None,
+        .Ssh => .Some("ssh"),
+        .File => .Some("file"),
+        .Input(sp) => .Some(sp.to_owned(input)),
+    }
+    let user: Option<str> = if u.has_user {
+        .Some(u.user_span.to_owned(input))
+    } else {
+        .None
+    }
+    let password: Option<str> = if u.has_password {
+        .Some(u.password_span.to_owned(input))
+    } else {
+        .None
+    }
+    let host: Option<str> = if u.has_host {
+        .Some(u.host_span.to_owned(input))
+    } else {
+        .None
+    }
+    let path: str = u.path_span.to_owned(input)
+    GitUrl {
+        scheme: scheme,
+        user: user,
+        password: password,
+        host: host,
+        port: u.port,
+        path: path,
+        print_scheme: u.print_scheme,
+        hint: u.hint,
+    }
+}
+
+/// Formats `GitUrlRef` into `out` matching upstream `GitUrl::build_string(url_compat)`.
+pub fn GitUrlRef.format_into(u: GitUrlRef, data: [u8], url_compat: bool, mut out: std.bytes.Bytes) {
+    if u.print_scheme || url_compat {
+        if u.scheme_bytes(data) is .Some(sc) {
+            out.push_bytes(sc)
+            out.push_str("://")
+        }
+    }
+
+    if u.has_user && u.has_password {
+        out.push_bytes(data[u.user_span.start..u.user_span.end])
+        out.push_byte(0x3Au8)
+        out.push_bytes(data[u.password_span.start..u.password_span.end])
+        out.push_byte(0x40u8)
+    } else if u.has_user {
+        out.push_bytes(data[u.user_span.start..u.user_span.end])
+        out.push_byte(0x40u8)
+    } else if u.has_password {
+        out.push_bytes(data[u.password_span.start..u.password_span.end])
+        out.push_byte(0x40u8)
+    }
+
+    if u.has_host {
+        out.push_bytes(data[u.host_span.start..u.host_span.end])
+    }
+
+    let p: [u8] = data[u.path_span.start..u.path_span.end]
+    match u.hint {
+        .Httplike => {
+            if u.port is .Some(port) {
+                out.push_byte(0x3Au8)
+                out.push_u64(port.to_u64())
+                out.push_byte(0x2Fu8)
+                out.push_bytes(p)
+            } else {
+                out.push_bytes(p)
+            }
+        },
+        .Sshlike => {
+            if u.port is .Some(port) {
+                out.push_byte(0x3Au8)
+                out.push_u64(port.to_u64())
+                out.push_byte(0x2Fu8)
+                out.push_bytes(p)
+            } else if url_compat {
+                out.push_byte(0x2Fu8)
+                out.push_bytes(p)
+            } else {
+                out.push_byte(0x3Au8)
+                out.push_bytes(p)
+            }
+        },
+        .Filelike => {
+            if u.port is .None {
+                out.push_bytes(p)
+            }
+        },
+        .Unknown => {},
+    }
+}
+
+/// Formats `GitUrlRef` as a printable Git URL string (upstream `Display`).
+pub fn GitUrlRef.to_str(u: GitUrlRef, input: str) -> str {
+    let data: [u8] = input
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len() + 8u64)
+    u.format_into(data, false, mut out)
+    out.to_str() ?? ""
+}
+
+/// Formats `GitUrlRef` as a normalized RFC 3986 / WHATWG URL string
+/// (upstream `url_compat_display` / `GitUrl::parse_to_url`).
+pub fn GitUrlRef.to_url_str(u: GitUrlRef, input: str) -> str {
+    let data: [u8] = input
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len() + 8u64)
+    u.format_into(data, true, mut out)
+    out.to_str() ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// Owned GitUrl (1-to-1 Parity with `git_url_parse::GitUrl`)
+// ---------------------------------------------------------------------------
+
+/// Owned representation of a parsed Git repository URL.
+///
+/// Mirrors every field and accessor of `git-url-parse 0.6.0`'s `GitUrl`.
+@derive(Eq, Hash, Show)
+pub struct GitUrl {
+    /// Scheme name (e.g., `"https"`, `"ssh"`, `"file"`, `"git"`, `"ftp"`, `"ftps"`).
+    pub scheme: Option<str>
+    /// Username from userinfo (`user@...`).
+    pub user: Option<str>
+    /// Password or token from userinfo (`user:password@...`).
+    pub password: Option<str>
+    /// Hostname or IP address of the Git host.
+    pub host: Option<str>
+    /// Optional TCP port number.
+    pub port: Option<u16>
+    /// File or network path to the repository.
+    pub path: str
+    /// Whether `scheme://` was explicitly present in the input and should be printed.
+    pub print_scheme: bool
+    /// Pattern classification derived during parsing.
+    pub hint: GitUrlParseHint
+}
+
+/// Returns a copy of `u` with `user` and `password` cleared (`trim_auth`).
+pub fn GitUrl.trim_auth(u: GitUrl) -> GitUrl {
+    GitUrl {
+        scheme: u.scheme.clone(),
+        user: .None,
+        password: .None,
+        host: u.host.clone(),
+        port: u.port,
+        path: u.path.clone(),
+        print_scheme: u.print_scheme,
+        hint: u.hint,
+    }
+}
+
+/// Returns `true` if `u.path` ends with `.git`.
+@inline(always)
+pub fn GitUrl.has_git_suffix(u: GitUrl) -> bool {
+    let b: [u8] = u.path
+    ends_with_dot_git(b, 0u64, b.len())
+}
+
+/// Classifies `u.scheme` into a `Scheme` enum variant.
+pub fn GitUrl.scheme_class(u: GitUrl) -> Scheme {
+    match u.scheme {
+        .Some(sc) => Scheme.from_bytes(sc),
+        .None => .Unspecified,
+    }
+}
+
+/// Internal builder matching upstream `GitUrl::build_string(url_compat)`.
+priv fn build_owned_string(u: GitUrl, url_compat: bool) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(u.path.len() + 32u64)
+
+    if u.print_scheme || url_compat {
+        if u.scheme is .Some(sc) {
+            out.push_str(sc)
+            out.push_str("://")
+        }
+    }
+
+    match u.user {
+        .Some(usr) => {
+            out.push_str(usr)
+            if u.password is .Some(pw) {
+                out.push_byte(0x3Au8)
+                out.push_str(pw)
+            }
+            out.push_byte(0x40u8)
+        },
+        .None => {
+            if u.password is .Some(pw) {
+                out.push_str(pw)
+                out.push_byte(0x40u8)
+            }
+        },
+    }
+
+    if u.host is .Some(h) {
+        out.push_str(h)
+    }
+
+    match u.hint {
+        .Httplike => {
+            if u.port is .Some(port) {
+                out.push_byte(0x3Au8)
+                out.push_u64(port.to_u64())
+                out.push_byte(0x2Fu8)
+                out.push_str(u.path)
+            } else {
+                out.push_str(u.path)
+            }
+        },
+        .Sshlike => {
+            if u.port is .Some(port) {
+                out.push_byte(0x3Au8)
+                out.push_u64(port.to_u64())
+                out.push_byte(0x2Fu8)
+                out.push_str(u.path)
+            } else if url_compat {
+                out.push_byte(0x2Fu8)
+                out.push_str(u.path)
+            } else {
+                out.push_byte(0x3Au8)
+                out.push_str(u.path)
+            }
+        },
+        .Filelike => {
+            if u.port is .None {
+                out.push_str(u.path)
+            }
+        },
+        .Unknown => {},
+    }
+
+    out.to_str() ?? ""
+}
+
+/// Formats `GitUrl` back to a printable Git URL string (upstream `Display`).
+pub fn GitUrl.to_str(u: GitUrl) -> str {
+    build_owned_string(u, false)
+}
+
+/// Formats `GitUrl` as a normalized RFC 3986 / WHATWG URL string
+/// (upstream `url_compat_display` / `Url::try_from`).
+pub fn GitUrl.to_url_str(u: GitUrl) -> str {
+    build_owned_string(u, true)
+}

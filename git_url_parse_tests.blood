@@ -1,0 +1,701 @@
+/// Comprehensive unit and parity test suite for `git_url_parse`.
+///
+/// Ports 100% of upstream `git-url-parse 0.6.0` tests (`tests/parse.rs`,
+/// `tests/provider.rs`, `tests/trim_auth.rs`, `tests/url_interop.rs`, and
+/// `examples/multi.rs` / `examples/trim_auth.rs`) plus edge-case and
+/// error-handling regressions.
+namespace git_url_parse
+
+// ---------------------------------------------------------------------------
+// Upstream `tests/parse.rs` (all 21 test cases)
+// ---------------------------------------------------------------------------
+
+test "upstream_parse_ssh_user_ports" {
+    let u_str: str = "ssh://git@host.tld:9999/user/project-name.git"
+    let parsed: GitUrl = GitUrl.parse(u_str)?
+
+    assert parsed.to_str() == u_str
+    assert parsed.scheme == .Some("ssh")
+    assert parsed.user == .Some("git")
+    assert parsed.password == .None
+    assert parsed.host == .Some("host.tld")
+    assert parsed.port == .Some(9999u16)
+    assert parsed.path == "user/project-name.git"
+    assert parsed.print_scheme
+    assert parsed.hint == .Sshlike
+}
+
+test "upstream_parse_ssh_no_scheme_no_user" {
+    let u_str: str = "host.tld:user/project-name.git"
+    let parsed: GitUrl = GitUrl.parse(u_str)?
+
+    assert parsed.to_str() == u_str
+    assert parsed.scheme == .Some("ssh")
+    assert parsed.user == .None
+    assert parsed.password == .None
+    assert parsed.host == .Some("host.tld")
+    assert parsed.port == .None
+    assert parsed.path == "user/project-name.git"
+    assert !parsed.print_scheme
+    assert parsed.hint == .Sshlike
+}
+
+test "upstream_parse_https_user_bitbucket" {
+    let u_str: str = "https://user@bitbucket.org/user/repo.git"
+    let parsed: GitUrl = GitUrl.parse(u_str)?
+
+    assert parsed.to_str() == u_str
+    assert parsed.scheme == .Some("https")
+    assert parsed.user == .Some("user")
+    assert parsed.password == .None
+    assert parsed.host == .Some("bitbucket.org")
+    assert parsed.port == .None
+    assert parsed.path == "/user/repo.git"
+    assert parsed.print_scheme
+    assert parsed.hint == .Httplike
+}
+
+test "upstream_parse_ssh_user_bitbucket" {
+    let u_str: str = "git@bitbucket.org:user/repo.git"
+    let parsed: GitUrl = GitUrl.parse(u_str)?
+
+    assert parsed.to_str() == u_str
+    assert parsed.scheme == .Some("ssh")
+    assert parsed.user == .Some("git")
+    assert parsed.password == .None
+    assert parsed.host == .Some("bitbucket.org")
+    assert parsed.port == .None
+    assert parsed.path == "user/repo.git"
+    assert !parsed.print_scheme
+    assert parsed.hint == .Sshlike
+}
+
+test "upstream_parse_https_user_auth_bitbucket" {
+    let u_str: str = "https://x-password-auth:token@bitbucket.org/owner/name.git"
+    let parsed: GitUrl = GitUrl.parse(u_str)?
+
+    assert parsed.to_str() == u_str
+    assert parsed.scheme == .Some("https")
+    assert parsed.user == .Some("x-password-auth")
+    assert parsed.password == .Some("token")
+    assert parsed.host == .Some("bitbucket.org")
+    assert parsed.port == .None
+    assert parsed.path == "/owner/name.git"
+    assert parsed.print_scheme
+    assert parsed.hint == .Httplike
+}
+
+test "upstream_parse_https_user_github" {
+    let u_str: str = "https://user@github.com/user/repo.git"
+    let parsed: GitUrl = GitUrl.parse(u_str)?
+
+    assert parsed.to_str() == u_str
+    assert parsed.scheme == .Some("https")
+    assert parsed.user == .Some("user")
+    assert parsed.password == .None
+    assert parsed.host == .Some("github.com")
+    assert parsed.port == .None
+    assert parsed.path == "/user/repo.git"
+    assert parsed.print_scheme
+}
+
+test "upstream_parse_ssh_user_github" {
+    let u_str: str = "git@github.com:user/repo.git"
+    let parsed: GitUrl = GitUrl.parse(u_str)?
+
+    assert parsed.to_str() == u_str
+    assert parsed.scheme == .Some("ssh")
+    assert parsed.user == .Some("git")
+    assert parsed.password == .None
+    assert parsed.host == .Some("github.com")
+    assert parsed.port == .None
+    assert parsed.path == "user/repo.git"
+    assert !parsed.print_scheme
+}
+
+test "upstream_parse_https_user_auth_github" {
+    let u_str: str = "https://password:x-oauth-basic@github.com/owner/name.git"
+    let parsed: GitUrl = GitUrl.parse(u_str)?
+
+    assert parsed.to_str() == u_str
+    assert parsed.scheme == .Some("https")
+    assert parsed.user == .Some("password")
+    assert parsed.password == .Some("x-oauth-basic")
+    assert parsed.host == .Some("github.com")
+    assert parsed.port == .None
+    assert parsed.path == "/owner/name.git"
+    assert parsed.print_scheme
+}
+
+test "upstream_parse_ssh_user_azure_devops" {
+    let u_str: str = "git@ssh.dev.azure.com:v3/CompanyName/ProjectName/RepoName"
+    let parsed: GitUrl = GitUrl.parse(u_str)?
+
+    assert parsed.to_str() == u_str
+    assert parsed.scheme == .Some("ssh")
+    assert parsed.user == .Some("git")
+    assert parsed.password == .None
+    assert parsed.host == .Some("ssh.dev.azure.com")
+    assert parsed.port == .None
+    assert parsed.path == "v3/CompanyName/ProjectName/RepoName"
+    assert !parsed.print_scheme
+}
+
+test "upstream_parse_https_user_azure_devops" {
+    let u_str: str = "https://organization@dev.azure.com/organization/project/_git/repo"
+    let parsed: GitUrl = GitUrl.parse(u_str)?
+
+    assert parsed.to_str() == u_str
+    assert parsed.scheme == .Some("https")
+    assert parsed.user == .Some("organization")
+    assert parsed.password == .None
+    assert parsed.host == .Some("dev.azure.com")
+    assert parsed.port == .None
+    assert parsed.path == "/organization/project/_git/repo"
+    assert parsed.print_scheme
+}
+
+test "upstream_parse_ftp_user" {
+    let u_str: str = "ftp://git@host.tld/user/project-name.git"
+    let parsed: GitUrl = GitUrl.parse(u_str)?
+
+    assert parsed.to_str() == u_str
+    assert parsed.scheme == .Some("ftp")
+    assert parsed.user == .Some("git")
+    assert parsed.password == .None
+    assert parsed.host == .Some("host.tld")
+    assert parsed.port == .None
+    assert parsed.path == "/user/project-name.git"
+    assert parsed.print_scheme
+}
+
+test "upstream_parse_ftps_user" {
+    let u_str: str = "ftps://git@host.tld/user/project-name.git"
+    let parsed: GitUrl = GitUrl.parse(u_str)?
+
+    assert parsed.to_str() == u_str
+    assert parsed.scheme == .Some("ftps")
+    assert parsed.user == .Some("git")
+    assert parsed.password == .None
+    assert parsed.host == .Some("host.tld")
+    assert parsed.port == .None
+    assert parsed.path == "/user/project-name.git"
+    assert parsed.print_scheme
+}
+
+test "upstream_parse_relative_unix_path" {
+    let u_str: str = "../project-name.git"
+    let parsed: GitUrl = GitUrl.parse(u_str)?
+
+    assert parsed.to_str() == u_str
+    assert parsed.scheme == .Some("file")
+    assert parsed.user == .None
+    assert parsed.password == .None
+    assert parsed.host == .None
+    assert parsed.port == .None
+    assert parsed.path == "../project-name.git"
+    assert !parsed.print_scheme
+    assert parsed.hint == .Filelike
+}
+
+test "upstream_parse_absolute_unix_path" {
+    let u_str: str = "/path/to/project-name.git"
+    let parsed: GitUrl = GitUrl.parse(u_str)?
+
+    assert parsed.to_str() == u_str
+    assert parsed.scheme == .Some("file")
+    assert parsed.user == .None
+    assert parsed.password == .None
+    assert parsed.host == .None
+    assert parsed.port == .None
+    assert parsed.path == "/path/to/project-name.git"
+    assert !parsed.print_scheme
+    assert parsed.hint == .Filelike
+}
+
+test "upstream_parse_relative_windows_path" {
+    let u_str: str = r"..\project-name.git"
+    let parsed: GitUrl = GitUrl.parse(u_str)?
+
+    assert parsed.to_str() == u_str
+    assert parsed.scheme == .Some("file")
+    assert parsed.user == .None
+    assert parsed.password == .None
+    assert parsed.host == .None
+    assert parsed.port == .None
+    assert parsed.path == r"..\project-name.git"
+    assert !parsed.print_scheme
+    assert parsed.hint == .Filelike
+}
+
+test "upstream_parse_absolute_windows_path" {
+    let u_str: str = r"c:\project-name.git"
+    let parsed: GitUrl = GitUrl.parse(u_str)?
+
+    assert parsed.to_str() == u_str
+    assert parsed.scheme == .Some("file")
+    assert parsed.user == .None
+    assert parsed.password == .None
+    assert parsed.host == .None
+    assert parsed.port == .None
+    assert parsed.path == r"c:\project-name.git"
+    assert !parsed.print_scheme
+    assert parsed.hint == .Filelike
+}
+
+test "upstream_parse_bad_ports_and_missing_hosts" {
+    let e1: Result<GitUrl, GitUrlParseError> = try GitUrl.parse(
+        "https://github.com:crypto-browserify/browserify-rsa.git",
+    )
+    assert e1 == .Err(.InvalidPortNumber)
+
+    let e2: Result<GitUrl, GitUrlParseError> = try GitUrl.parse("https://example.org:7z")
+    assert e2 == .Err(.InvalidPortNumber)
+
+    let e3: Result<GitUrl, GitUrlParseError> = try GitUrl.parse("https://example.org:70000")
+    assert e3 == .Err(.InvalidPortNumber)
+
+    let e4: Result<GitUrl, GitUrlParseError> = try GitUrl.parse("https://:443")
+    assert e4 == .Err(.InvalidPathEmpty)
+
+    let e5: Result<GitUrl, GitUrlParseError> = try GitUrl.parse("https://user:pass@")
+    assert e5 == .Err(.InvalidPathEmpty)
+
+    let e6: Result<GitUrl, GitUrlParseError> = try GitUrl.parse("foo://exa[mple.org/owner/repo.git")
+    assert e6.is_err()
+}
+
+test "upstream_parse_short_git" {
+    let u_str: str = "git:github.com/owner/name.git"
+    let expected: str = "git://github.com/owner/name.git"
+    let parsed: GitUrl = GitUrl.parse(u_str)?
+
+    assert parsed.to_str() == expected
+    assert parsed.scheme == .Some("git")
+    assert parsed.user == .None
+    assert parsed.password == .None
+    assert parsed.host == .Some("github.com")
+    assert parsed.port == .None
+    assert parsed.path == "/owner/name.git"
+    assert parsed.print_scheme
+}
+
+// ---------------------------------------------------------------------------
+// Upstream `tests/provider.rs` (all 12 test cases + custom GitProvider)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct CustomTestProvider {
+    pub host_tag: str
+}
+
+impl GitProvider for CustomTestProvider {
+    fn from_git_url(url: GitUrl) -> CustomTestProvider fails { GitUrlParseError } {
+        CustomTestProvider { host_tag: url.host.clone() ?? "none" }
+    }
+}
+
+test "upstream_provider_generic_http_ssh_and_self_host" {
+    let p1: GitUrl = GitUrl.parse("https://github.com/tjtelan/git-url-parse-rs.git")?
+    let g1: GenericProvider = p1.provider_info<GenericProvider>()?
+    assert g1.owner == "tjtelan"
+    assert g1.repo == "git-url-parse-rs"
+    assert g1.fullname() == "tjtelan/git-url-parse-rs"
+
+    let p2: GitUrl = GitUrl.parse("git@github.com:tjtelan/git-url-parse-rs.git")?
+    let g2: GenericProvider = p2.generic_provider()?
+    assert g2.owner == "tjtelan"
+    assert g2.repo == "git-url-parse-rs"
+    assert g2.fullname() == "tjtelan/git-url-parse-rs"
+
+    let p3: GitUrl = GitUrl.parse("http://git.example.com:3000/user/repo.git")?
+    let g3: GenericProvider = p3.provider_info<GenericProvider>()?
+    assert g3.owner == "user"
+    assert g3.repo == "repo"
+    assert g3.fullname() == "user/repo"
+
+    let p4: GitUrl = GitUrl.parse("http://git.example.com:3000/user/repo")?
+    let g4: GenericProvider = p4.generic_provider()?
+    assert g4.owner == "user"
+    assert g4.repo == "repo"
+    assert g4.fullname() == "user/repo"
+}
+
+test "upstream_provider_custom_trait_impl" {
+    let parsed: GitUrl = GitUrl.parse("git@github.com:tjtelan/git-url-parse-rs.git")?
+    let custom: CustomTestProvider = parsed.provider_info<CustomTestProvider>()?
+    assert custom == CustomTestProvider { host_tag: "github.com" }
+}
+
+test "upstream_provider_azure_devops_http_and_ssh" {
+    let p1: GitUrl = GitUrl.parse(
+        "https://CompanyName@dev.azure.com/CompanyName/ProjectName/_git/RepoName",
+    )?
+    let a1: AzureDevOpsProvider = p1.provider_info<AzureDevOpsProvider>()?
+    assert a1.org == "CompanyName"
+    assert a1.project == "ProjectName"
+    assert a1.repo == "RepoName"
+    assert a1.fullname() == "CompanyName/ProjectName/RepoName"
+
+    let p2: GitUrl = GitUrl.parse("git@ssh.dev.azure.com:v3/CompanyName/ProjectName/RepoName.git")?
+    let a2: AzureDevOpsProvider = p2.azure_devops_provider()?
+    assert a2.org == "CompanyName"
+    assert a2.project == "ProjectName"
+    assert a2.repo == "RepoName"
+    assert a2.fullname() == "CompanyName/ProjectName/RepoName"
+}
+
+test "upstream_provider_gitlab_and_subgroups" {
+    let p1: GitUrl = GitUrl.parse("https://gitlab.com/gitlab-org/gitlab.git")?
+    let gl1: GitLabProvider = p1.provider_info<GitLabProvider>()?
+    assert gl1.owner == "gitlab-org"
+    assert gl1.subgroup == .None
+    assert gl1.repo == "gitlab"
+    assert gl1.fullname() == "gitlab-org/gitlab"
+
+    let p2: GitUrl = GitUrl.parse("git@gitlab.com:gitlab-org/gitlab.git")?
+    let gl2: GitLabProvider = p2.gitlab_provider()?
+    assert gl2.owner == "gitlab-org"
+    assert gl2.subgroup == .None
+    assert gl2.repo == "gitlab"
+    assert gl2.fullname() == "gitlab-org/gitlab"
+
+    let p3: GitUrl = GitUrl.parse("https://gitlab.com/gitlab-org/sbom/systems/gitlab-core.git")?
+    let gl3: GitLabProvider = p3.provider_info<GitLabProvider>()?
+    assert gl3.owner == "gitlab-org"
+    assert gl3.subgroup == .Some(["sbom", "systems"])
+    assert gl3.repo == "gitlab-core"
+    assert gl3.fullname() == "gitlab-org/sbom/systems/gitlab-core"
+
+    let p4: GitUrl = GitUrl.parse("git@gitlab.com:gitlab-org/sbom/systems/gitlab-core.git")?
+    let gl4: GitLabProvider = p4.gitlab_provider()?
+    assert gl4.owner == "gitlab-org"
+    assert gl4.subgroup == .Some(["sbom", "systems"])
+    assert gl4.repo == "gitlab-core"
+    assert gl4.fullname() == "gitlab-org/sbom/systems/gitlab-core"
+}
+
+test "upstream_provider_filepath_unsupported" {
+    let parsed: GitUrl = GitUrl.parse("file:///home/user/Documents/")?
+    let res: Result<GenericProvider, GitUrlParseError> = try parsed.generic_provider()
+    assert res == .Err(.ProviderUnsupported)
+}
+
+// ---------------------------------------------------------------------------
+// Upstream `tests/trim_auth.rs` (all 9 test cases)
+// ---------------------------------------------------------------------------
+
+test "upstream_trim_auth_all_cases" {
+    assert trim_auth("ssh://git@host.tld:9999/user/project-name.git")?
+        == "ssh://host.tld:9999/user/project-name.git"
+    assert trim_auth("https://user@bitbucket.org/user/repo.git")?
+        == "https://bitbucket.org/user/repo.git"
+    assert trim_auth("git@bitbucket.org:user/repo.git")?
+        == "bitbucket.org:user/repo.git"
+    assert trim_auth("https://x-token-auth:token@bitbucket.org/owner/name.git/")?
+        == "https://bitbucket.org/owner/name.git/"
+    assert trim_auth("https://user@github.com/user/repo.git/")?
+        == "https://github.com/user/repo.git/"
+    assert trim_auth("git@github.com:user/repo.git")?
+        == "github.com:user/repo.git"
+    assert trim_auth("https://token:x-oauth-basic@github.com/owner/name.git/")?
+        == "https://github.com/owner/name.git/"
+    assert trim_auth("git@ssh.dev.azure.com:v3/CompanyName/ProjectName/RepoName")?
+        == "ssh.dev.azure.com:v3/CompanyName/ProjectName/RepoName"
+    assert trim_auth("https://organization@dev.azure.com/organization/project/_git/repo")?
+        == "https://dev.azure.com/organization/project/_git/repo"
+}
+
+// ---------------------------------------------------------------------------
+// Upstream `tests/url_interop.rs` (normalization & URL conversion parity)
+// ---------------------------------------------------------------------------
+
+test "upstream_url_interop_normalization" {
+    let ssh_in: str = "git@host.tld:user/project-name.git"
+    let ssh_parsed: GitUrl = GitUrl.parse(ssh_in)?
+    assert ssh_parsed.to_url_str() == "ssh://git@host.tld/user/project-name.git"
+    assert GitUrl.parse_to_url(ssh_in)? == "ssh://git@host.tld/user/project-name.git"
+
+    let https_in: str = "https://user@github.com/user/repo.git"
+    assert GitUrl.parse(https_in)?.to_url_str() == https_in
+    assert normalize_url(https_in)? == https_in
+
+    let gh_ssh: str = "git@github.com:user/repo.git"
+    assert GitUrl.parse(gh_ssh)?.to_url_str() == "ssh://git@github.com/user/repo.git"
+    assert normalize_url(gh_ssh)? == "ssh://git@github.com/user/repo.git"
+
+    assert GitUrl.parse_to_url("../project-name.git")? == "file://../project-name.git"
+
+    let az_url: str = GitUrl.parse_to_url(
+        "git@ssh.dev.azure.com:v3/CompanyName/ProjectName/RepoName.git",
+    )?
+    assert az_url == "ssh://git@ssh.dev.azure.com/v3/CompanyName/ProjectName/RepoName.git"
+    let az_reparsed: GitUrl = GitUrl.parse(az_url)?
+    let az_prov: AzureDevOpsProvider = az_reparsed.azure_devops_provider()?
+    assert az_prov.org == "CompanyName"
+    assert az_prov.project == "ProjectName"
+    assert az_prov.repo == "RepoName"
+
+    let gl_url: str = GitUrl.parse_to_url(
+        "git@gitlab.com:gitlab-org/sbom/systems/gitlab-core.git",
+    )?
+    assert gl_url == "ssh://git@gitlab.com/gitlab-org/sbom/systems/gitlab-core.git"
+    let gl_reparsed: GitUrl = GitUrl.parse(gl_url)?
+    let gl_prov: GitLabProvider = gl_reparsed.gitlab_provider()?
+    assert gl_prov.owner == "gitlab-org"
+    assert gl_prov.subgroup == .Some(["sbom", "systems"])
+    assert gl_prov.repo == "gitlab-core"
+}
+
+// ---------------------------------------------------------------------------
+// Upstream `examples/multi.rs` & `examples/trim_auth.rs` Vectors
+// ---------------------------------------------------------------------------
+
+test "upstream_examples_vectors" {
+    let u1: GitUrl = GitUrl.parse("git+ssh://git@some-host.com/and-the-path/name")?
+    assert u1.scheme == .Some("ssh")
+    assert u1.user == .Some("git")
+    assert u1.host == .Some("some-host.com")
+    assert u1.path == "and-the-path/name"
+    assert u1.print_scheme
+    assert u1.hint == .Sshlike
+    assert u1.to_str() == "ssh://git@some-host.com:and-the-path/name"
+    assert u1.to_url_str() == "ssh://git@some-host.com/and-the-path/name"
+
+    let u2: GitUrl = GitUrl.parse("ssh+git://git@some-host.com/and-the-path/name")?
+    assert u2.scheme == .Some("ssh")
+    assert u2.path == "and-the-path/name"
+    assert u2.hint == .Sshlike
+
+    // Upstream 0.6.0 short_git_scheme_check quirk on `git://`:
+    let u3: GitUrl = GitUrl.parse("git://some-host.com/and-the-path/name")?
+    assert u3.scheme == .Some("git")
+    assert u3.host == .None
+    assert u3.path == "//some-host.com/and-the-path/name"
+    assert u3.to_str() == "git:////some-host.com/and-the-path/name"
+
+    let u4: GitUrl = GitUrl.parse("ssh://git@github.com:22/asdf/asdf.git")?
+    assert u4.port == .Some(22u16)
+    assert u4.path == "asdf/asdf.git"
+    assert u4.to_str() == "ssh://git@github.com:22/asdf/asdf.git"
+
+    let u5: GitUrl = GitUrl.parse("file:///path/to/repo.git/")?
+    assert u5.scheme == .Some("file")
+    assert u5.path == "/path/to/repo.git/"
+    assert u5.print_scheme
+    assert u5.to_str() == "file:///path/to/repo.git/"
+
+    let u6: GitUrl = GitUrl.parse("~/path/to/repo.git/")?
+    assert u6.scheme == .Some("file")
+    assert u6.path == "~/path/to/repo.git/"
+    assert !u6.print_scheme
+
+    let u7: GitUrl = GitUrl.parse("./path/to/repo.git")?
+    assert u7.scheme == .Some("file")
+    assert u7.path == "./path/to/repo.git"
+    assert !u7.print_scheme
+
+    let u8: GitUrl = GitUrl.parse("ssh://git@bitbucket.org/workspace_ID/repo_name.git")?
+    assert u8.scheme == .Some("ssh")
+    assert u8.user == .Some("git")
+    assert u8.host == .Some("bitbucket.org")
+    assert u8.path == "workspace_ID/repo_name.git"
+    let g8: GenericProvider = u8.generic_provider()?
+    assert g8.owner == "workspace_ID"
+    assert g8.repo == "repo_name"
+}
+
+// ---------------------------------------------------------------------------
+// Error Variants, Security & Edge Cases
+// ---------------------------------------------------------------------------
+
+test "error_found_null_bytes_priority" {
+    let b1: [u8] = [0x68u8, 0x74u8, 0x74u8, 0x70u8, 0x73u8, 0x3Au8, 0x2Fu8, 0x2Fu8, 0x00u8]
+    assert (try parse_bytes(b1)) == .Err(.FoundNullBytes)
+
+    // Null byte after valid path still returns FoundNullBytes
+    let b2: std.bytes.Bytes = std.bytes.Bytes.new()
+    b2.push_str("https://github.com/owner/repo.git")
+    b2.push_byte(0x00u8)
+    assert (try parse_bytes(b2.view_of())) == .Err(.FoundNullBytes)
+
+    // Null byte after invalid port still returns FoundNullBytes (matching upstream line 205)
+    let b3: std.bytes.Bytes = std.bytes.Bytes.new()
+    b3.push_str("https://example.org:7z")
+    b3.push_byte(0x00u8)
+    assert (try parse_bytes(b3.view_of())) == .Err(.FoundNullBytes)
+}
+
+test "error_password_unsupported_and_file_pattern" {
+    assert (try GitUrl.parse("ssh://user:secret@github.com/owner/repo.git"))
+        == .Err(.InvalidPasswordUnsupported)
+    assert (try GitUrl.parse("file://localhost/path/to/repo.git"))
+        == .Err(.InvalidFilePattern)
+    assert (try GitUrl.parse("file://user@/path/to/repo.git"))
+        == .Err(.InvalidFilePattern)
+    assert (try GitUrl.parse("file://user:pass@/path/to/repo.git"))
+        == .Err(.InvalidPasswordUnsupported)
+    assert (try GitUrl.parse("")) == .Err(.InvalidPathEmpty)
+    assert (try GitUrl.parse("   ")) == .Err(.InvalidPathEmpty)
+    assert (try GitUrl.parse("https://github.com")) == .Err(.InvalidPathEmpty)
+    assert (try GitUrl.parse("ssh://github.com")) == .Err(.InvalidPathEmpty)
+}
+
+test "error_malformed_userinfo_and_unknown_hint" {
+    assert (try GitUrl.parse("https://:pass@github.com/owner/repo.git"))
+        == .Err(.InvalidPathEmpty)
+    assert (try GitUrl.parse("https://user:@github.com/owner/repo.git"))
+        == .Err(.InvalidPathEmpty)
+    // No scheme, no ':' path separator -> hint Unknown -> UrlParseError
+    assert (try GitUrl.parse("github.com/owner/repo.git")) == .Err(.UrlParseError)
+    assert (try GitUrl.parse("git@hostname:22/path/to/repo.git")) == .Err(.UrlParseError)
+    // Invalid IPv4 host on special scheme
+    assert (try GitUrl.parse("https://127.0.0.999/owner/repo.git")) == .Err(.UrlParseError)
+    assert (try GitUrl.parse("https://999.1.1.1/owner/repo.git")) == .Err(.UrlParseError)
+    // Valid IPv4 host on special scheme
+    let ip_ok: GitUrl = GitUrl.parse("https://127.0.0.1:8443/owner/repo.git")?
+    assert ip_ok.host == .Some("127.0.0.1")
+    assert ip_ok.port == .Some(8443u16)
+    // Backslash in non-special host fails URL validation
+    assert (try GitUrl.parse(r"ssh://bad\host/owner/repo.git")) == .Err(.UrlParseError)
+}
+
+test "edge_ports_query_fragment_and_suffix" {
+    let p0: GitUrl = GitUrl.parse("ssh://git@host.tld:0/a/b.git")?
+    assert p0.port == .Some(0u16)
+
+    let pmax: GitUrl = GitUrl.parse("ssh://git@host.tld:65535/a/b.git")?
+    assert pmax.port == .Some(65535u16)
+
+    // Out-of-range port on http fails with InvalidPortNumber
+    assert (try GitUrl.parse("https://host.tld:65536/a/b.git")) == .Err(.InvalidPortNumber)
+    assert (try GitUrl.parse("https://host.tld:/a/b.git")) == .Err(.InvalidPortNumber)
+
+    // Query and fragment stop pchar scanning cleanly (matching upstream)
+    let pq: GitUrl = GitUrl.parse("https://github.com/owner/repo.git?ref=main#readme")?
+    assert pq.path == "/owner/repo.git"
+    assert pq.has_git_suffix()
+
+    let p_no_git: GitUrl = GitUrl.parse("https://github.com/owner/repo")?
+    assert !p_no_git.has_git_suffix()
+
+    // Case-insensitive FILE scheme
+    let pf: GitUrl = GitUrl.parse("FILE:///tmp/local-repo.git")?
+    assert pf.scheme == .Some("file")
+    assert pf.hint == .Filelike
+    assert pf.print_scheme
+}
+
+test "edge_providers_deep_gitlab_azure_generic" {
+    // Deep GitLab subgroups (4 subgroups) + repeated .git suffix
+    let gl_u: GitUrl = GitUrl.parse("https://gitlab.com/org/g1/g2/g3/g4/service.git.git")?
+    let gl: GitLabProvider = gl_u.gitlab_provider()?
+    assert gl.owner == "org"
+    assert gl.subgroup == .Some(["g1", "g2", "g3", "g4"])
+    assert gl.repo == "service"
+    assert gl.fullname() == "org/g1/g2/g3/g4/service"
+
+    // GitLab < 2 segments fails with ProviderParseFail
+    let gl_bad: GitUrl = GitUrl.parse("https://gitlab.com/only-owner.git")?
+    assert (try gl_bad.gitlab_provider()) == .Err(.ProviderParseFail)
+
+    // Generic provider with trailing slash after .git (keeps .git per upstream generic.rs:52)
+    let gen_trail: GitUrl = GitUrl.parse("https://github.com/owner/repo.git/")?
+    let g_trail: GenericProvider = gen_trail.generic_provider()?
+    assert g_trail.owner == "owner"
+    assert g_trail.repo == "repo.git"
+
+    // Generic provider with single segment fails with NomParseError
+    let gen_bad: GitUrl = GitUrl.parse("https://github.com/only-one")?
+    assert (try gen_bad.generic_provider()) == .Err(.NomParseError)
+
+    // Azure DevOps HTTP without _git/ segment
+    let az_no_git: GitUrl = GitUrl.parse("https://dev.azure.com/MyOrg/MyProj/MyRepo")?
+    let az: AzureDevOpsProvider = az_no_git.azure_devops_provider()?
+    assert az.org == "MyOrg"
+    assert az.project == "MyProj"
+    assert az.repo == "MyRepo"
+
+    // Azure DevOps SSH without .git suffix
+    let az_ssh: GitUrl = GitUrl.parse("git@ssh.dev.azure.com:v3/MyOrg/MyProj/MyRepo")?
+    let az2: AzureDevOpsProvider = az_ssh.azure_devops_provider()?
+    assert az2.org == "MyOrg"
+    assert az2.project == "MyProj"
+    assert az2.repo == "MyRepo"
+    assert az2.fullname() == "MyOrg/MyProj/MyRepo"
+
+    // Azure DevOps malformed path (< 3 parts)
+    let az_bad: GitUrl = GitUrl.parse("https://dev.azure.com/only/two")?
+    assert (try az_bad.azure_devops_provider()) == .Err(.NomParseError)
+}
+
+test "helpers_scheme_provider_kind_and_error_metadata" {
+    let gh: GitUrl = parse("https://github.com/org/repo.git")?
+    assert gh.scheme_class() == .Https
+    assert detect_provider(gh) == .GitHub
+
+    let gl: GitUrl = parse("git@gitlab.com:group/sub/repo.git")?
+    assert gl.scheme_class() == .Ssh
+    assert detect_provider(gl) == .GitLab
+
+    let bb: GitUrl = parse("git@bitbucket.org:team/repo.git")?
+    assert detect_provider(bb) == .Bitbucket
+
+    let az1: GitUrl = parse("https://org@dev.azure.com/org/proj/_git/repo")?
+    assert detect_provider(az1) == .AzureDevOps
+
+    let az2: GitUrl = parse("https://contoso.visualstudio.com/org/proj/_git/repo")?
+    assert detect_provider(az2) == .AzureDevOps
+
+    let custom: GitUrl = parse("http://git.internal.local:8080/team/app.git")?
+    assert custom.scheme_class() == .Http
+    assert detect_provider(custom) == .Generic
+
+    let local: GitUrl = parse("/srv/git/app.git")?
+    assert local.scheme_class() == .File
+    assert detect_provider(local) == .LocalFile
+
+    assert Scheme.to_str(.Https) == "https"
+    assert Scheme.to_str(.Http) == "http"
+    assert Scheme.to_str(.Ssh) == "ssh"
+    assert Scheme.to_str(.Git) == "git"
+    assert Scheme.to_str(.File) == "file"
+    assert Scheme.to_str(.Ftp) == "ftp"
+    assert Scheme.to_str(.Ftps) == "ftps"
+    assert Scheme.to_str(.Custom) == "custom"
+    assert Scheme.to_str(.Unspecified) == ""
+
+    assert GitUrlParseHint.Unknown.code() == 0u64
+    assert GitUrlParseHint.Sshlike.code() == 1u64
+    assert GitUrlParseHint.Filelike.code() == 2u64
+    assert GitUrlParseHint.Httplike.code() == 3u64
+    assert GitUrlParseHint.Sshlike.to_str() == "sshlike"
+
+    assert GitUrlParseError.UrlParseError.code() == 0u64
+    assert GitUrlParseError.NomParseError.code() == 1u64
+    assert GitUrlParseError.InvalidPathEmpty.code() == 2u64
+    assert GitUrlParseError.InvalidPortNumber.code() == 3u64
+    assert GitUrlParseError.InvalidPasswordUnsupported.code() == 4u64
+    assert GitUrlParseError.InvalidFilePattern.code() == 5u64
+    assert GitUrlParseError.ProviderUnsupported.code() == 6u64
+    assert GitUrlParseError.FoundNullBytes.code() == 7u64
+    assert GitUrlParseError.ProviderParseFail.code() == 8u64
+    assert GitUrlParseError.UnexpectedError.code() == 9u64
+    assert !GitUrlParseError.FoundNullBytes.to_str().is_empty()
+}
+
+test "unicode_and_invalid_utf8_bytes" {
+    let uni: GitUrl = GitUrl.parse("https://github.com/café/projeto-β.git")?
+    assert uni.host == .Some("github.com")
+    assert uni.path == "/café/projeto-β.git"
+    let gp: GenericProvider = uni.generic_provider()?
+    assert gp.owner == "café"
+    assert gp.repo == "projeto-β"
+
+    // Invalid UTF-8 byte sequence fails safely with UnexpectedError (zero traps)
+    let bad_utf8: [u8] = [
+        0x68u8, 0x74u8, 0x74u8, 0x70u8, 0x73u8, 0x3Au8, 0x2Fu8, 0x2Fu8,
+        0x67u8, 0x69u8, 0x74u8, 0x2Eu8, 0x69u8, 0x6Fu8, 0x2Fu8, 0xFFu8, 0xFEu8,
+    ]
+    assert (try parse_bytes(bad_utf8)) == .Err(.UnexpectedError)
+}

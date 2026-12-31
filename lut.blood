@@ -1,0 +1,368 @@
+/// Static 256-byte lookup table and UTF-8 / ASCII byte helpers for O(1)
+/// branch-minimal Git URL scanning matching `git-url-parse 0.6.0` (`spec.rs`).
+namespace git_url_parse
+
+/// Bit flag: ASCII alphabetic (`A-Z`, `a-z`) — valid RFC 3986 scheme start.
+pub const BIT_SCHEME_FIRST: u8 = 0x01u8
+
+/// Bit flag: RFC 3986 scheme continuation (`A-Z`, `a-z`, `0-9`, `+`, `-`, `.`).
+pub const BIT_SCHEME_CONT: u8 = 0x02u8
+
+/// Bit flag: ASCII alphanumeric (`A-Z`, `a-z`, `0-9`).
+pub const BIT_ALNUM: u8 = 0x04u8
+
+/// Bit flag: ASCII RFC 3986 `unreserved` (`A-Z`, `a-z`, `0-9`, `-`, `.`, `_`, `~`).
+pub const BIT_UNRESERVED: u8 = 0x08u8
+
+/// Bit flag: ASCII `reg-name` (`unreserved` | `sub-delims` | `'\\'`).
+pub const BIT_REG_NAME: u8 = 0x10u8
+
+/// Bit flag: ASCII `pchar` (`reg-name` | `':'` | `'@'`).
+pub const BIT_PCHAR: u8 = 0x20u8
+
+/// Bit flag: ASCII path byte (`pchar` | `'/'`).
+pub const BIT_PATH: u8 = 0x40u8
+
+/// Bit flag: non-ASCII UTF-8 byte (`0x80..=0xFF`).
+pub const BIT_NON_ASCII: u8 = 0x80u8
+
+/// Unified 256-byte classification bitmask for Git URL parsing.
+///
+/// Exact match to `git-url-parse 0.6.0`'s `spec.rs` character predicates:
+/// - `unreserved_uri_chars`: alphanumeric, `-`, `.`, `_`, `~`
+/// - `subdelims_uri_chars`: `!`, `$`, `&`, `'`, `(`, `)`, `*`, `+`, `,`, `;`, `=`, `\`
+/// - `reg_name_uri_chars`: `unreserved || subdelims`
+/// - `pchar_uri_chars`: `reg_name || ':' || '@'`
+pub const URI_LUT: [u8; 256] = [
+    // 0x00..0x0F
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    // 0x10..0x1F
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    // 0x20..0x2F: ' ' ! " # $ % & ' ( ) * + , - . /
+    0x00u8, 0x70u8, 0x00u8, 0x00u8, 0x70u8, 0x00u8, 0x70u8, 0x70u8,
+    0x70u8, 0x70u8, 0x70u8, 0x72u8, 0x70u8, 0x7Au8, 0x7Au8, 0x40u8,
+    // 0x30..0x3F: 0-9 : ; < = > ?
+    0x7Eu8, 0x7Eu8, 0x7Eu8, 0x7Eu8, 0x7Eu8, 0x7Eu8, 0x7Eu8, 0x7Eu8,
+    0x7Eu8, 0x7Eu8, 0x60u8, 0x70u8, 0x00u8, 0x70u8, 0x00u8, 0x00u8,
+    // 0x40..0x4F: @ A-O
+    0x60u8, 0x7Fu8, 0x7Fu8, 0x7Fu8, 0x7Fu8, 0x7Fu8, 0x7Fu8, 0x7Fu8,
+    0x7Fu8, 0x7Fu8, 0x7Fu8, 0x7Fu8, 0x7Fu8, 0x7Fu8, 0x7Fu8, 0x7Fu8,
+    // 0x50..0x5F: P-Z [ \ ] ^ _
+    0x7Fu8, 0x7Fu8, 0x7Fu8, 0x7Fu8, 0x7Fu8, 0x7Fu8, 0x7Fu8, 0x7Fu8,
+    0x7Fu8, 0x7Fu8, 0x7Fu8, 0x00u8, 0x70u8, 0x00u8, 0x00u8, 0x78u8,
+    // 0x60..0x6F: ` a-o
+    0x00u8, 0x7Fu8, 0x7Fu8, 0x7Fu8, 0x7Fu8, 0x7Fu8, 0x7Fu8, 0x7Fu8,
+    0x7Fu8, 0x7Fu8, 0x7Fu8, 0x7Fu8, 0x7Fu8, 0x7Fu8, 0x7Fu8, 0x7Fu8,
+    // 0x70..0x7F: p-z { | } ~ DEL
+    0x7Fu8, 0x7Fu8, 0x7Fu8, 0x7Fu8, 0x7Fu8, 0x7Fu8, 0x7Fu8, 0x7Fu8,
+    0x7Fu8, 0x7Fu8, 0x7Fu8, 0x00u8, 0x00u8, 0x00u8, 0x78u8, 0x00u8,
+    // 0x80..0xFF: non-ASCII UTF-8 bytes
+    0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8,
+    0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8,
+    0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8,
+    0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8,
+    0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8,
+    0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8,
+    0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8,
+    0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8,
+    0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8,
+    0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8,
+    0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8,
+    0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8,
+    0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8,
+    0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8,
+    0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8,
+    0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8,
+]
+
+/// Decoded UTF-8 scalar step for zero-allocation non-ASCII scanning.
+@derive(Copy, Eq)
+priv struct Utf8Step {
+    pub valid: bool
+    pub cp: u32
+    pub width: u64
+}
+
+/// Decodes one UTF-8 scalar starting at `data[pos]` without trapping on
+/// malformed byte sequences.
+priv fn decode_utf8_at(data: [u8], pos: u64, end: u64) -> Utf8Step {
+    if pos >= end {
+        return Utf8Step { valid: false, cp: 0u32, width: 0u64 }
+    }
+    let b0: u8 = data[pos]
+    if b0 < 0x80u8 {
+        return Utf8Step { valid: true, cp: b0.to_u32(), width: 1u64 }
+    }
+    if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
+        if pos + 2u64 > end {
+            return Utf8Step { valid: false, cp: 0u32, width: 0u64 }
+        }
+        let b1: u8 = data[pos + 1u64]
+        if (b1 & 0xC0u8) != 0x80u8 {
+            return Utf8Step { valid: false, cp: 0u32, width: 0u64 }
+        }
+        let cp: u32 = ((b0 & 0x1Fu8).to_u32() << 6u32) | (b1 & 0x3Fu8).to_u32()
+        return Utf8Step { valid: true, cp: cp, width: 2u64 }
+    }
+    if b0 >= 0xE0u8 && b0 <= 0xEFu8 {
+        if pos + 3u64 > end {
+            return Utf8Step { valid: false, cp: 0u32, width: 0u64 }
+        }
+        let b1: u8 = data[pos + 1u64]
+        let b2: u8 = data[pos + 2u64]
+        if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 {
+            return Utf8Step { valid: false, cp: 0u32, width: 0u64 }
+        }
+        if b0 == 0xE0u8 && b1 < 0xA0u8 {
+            return Utf8Step { valid: false, cp: 0u32, width: 0u64 }
+        }
+        if b0 == 0xEDu8 && b1 >= 0xA0u8 {
+            return Utf8Step { valid: false, cp: 0u32, width: 0u64 }
+        }
+        let cp: u32 = ((b0 & 0x0Fu8).to_u32() << 12u32)
+            | ((b1 & 0x3Fu8).to_u32() << 6u32)
+            | (b2 & 0x3Fu8).to_u32()
+        return Utf8Step { valid: true, cp: cp, width: 3u64 }
+    }
+    if b0 >= 0xF0u8 && b0 <= 0xF4u8 {
+        if pos + 4u64 > end {
+            return Utf8Step { valid: false, cp: 0u32, width: 0u64 }
+        }
+        let b1: u8 = data[pos + 1u64]
+        let b2: u8 = data[pos + 2u64]
+        let b3: u8 = data[pos + 3u64]
+        if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 || (b3 & 0xC0u8) != 0x80u8 {
+            return Utf8Step { valid: false, cp: 0u32, width: 0u64 }
+        }
+        if b0 == 0xF0u8 && b1 < 0x90u8 {
+            return Utf8Step { valid: false, cp: 0u32, width: 0u64 }
+        }
+        if b0 == 0xF4u8 && b1 > 0x8Fu8 {
+            return Utf8Step { valid: false, cp: 0u32, width: 0u64 }
+        }
+        let cp: u32 = ((b0 & 0x07u8).to_u32() << 18u32)
+            | ((b1 & 0x3Fu8).to_u32() << 12u32)
+            | ((b2 & 0x3Fu8).to_u32() << 6u32)
+            | (b3 & 0x3Fu8).to_u32()
+        return Utf8Step { valid: true, cp: cp, width: 4u64 }
+    }
+    Utf8Step { valid: false, cp: 0u32, width: 0u64 }
+}
+
+/// Checks whether a non-ASCII Unicode scalar value is alphanumeric (letters and
+/// decimal digits across Latin, Greek, Cyrillic, Arabic, Hebrew, Devanagari,
+/// CJK, Hiragana, Katakana, Hangul, and related scripts).
+priv fn is_non_ascii_alnum(cp: u32) -> bool {
+    if cp == 0x00AAu32 || cp == 0x00B5u32 || cp == 0x00BAu32 {
+        return true
+    }
+    if cp >= 0x00C0u32 && cp <= 0x00D6u32 {
+        return true
+    }
+    if cp >= 0x00D8u32 && cp <= 0x00F6u32 {
+        return true
+    }
+    if cp >= 0x00F8u32 && cp <= 0x02C1u32 {
+        return true
+    }
+    if cp >= 0x0370u32 && cp <= 0x052Fu32 {
+        return true
+    }
+    if cp >= 0x0590u32 && cp <= 0x06FFu32 {
+        return true
+    }
+    if cp >= 0x0900u32 && cp <= 0x097Fu32 {
+        return true
+    }
+    if cp >= 0x1E00u32 && cp <= 0x1FFFu32 {
+        return true
+    }
+    if cp >= 0x3041u32 && cp <= 0x30FFu32 {
+        return true
+    }
+    if cp >= 0x3400u32 && cp <= 0x9FFFu32 {
+        return true
+    }
+    if cp >= 0xAC00u32 && cp <= 0xD7A3u32 {
+        return true
+    }
+    false
+}
+
+/// Scans forward from `start` while bytes satisfy `mask` (or non-ASCII Unicode
+/// alphanumeric when `BIT_UNRESERVED` is part of the class).
+@inline(always)
+priv fn scan_uri_class(data: [u8], start: u64, end: u64, mask: u8) -> u64 {
+    let i: u64 = start
+    while i < end {
+        let flags: u8 = URI_LUT[data[i].to_u64()]
+        if (flags & mask) != 0u8 {
+            i += 1u64
+        } else if flags == BIT_NON_ASCII {
+            let step: Utf8Step = decode_utf8_at(data, i, end)
+            if step.valid && is_non_ascii_alnum(step.cp) {
+                i += step.width
+            } else {
+                break
+            }
+        } else {
+            break
+        }
+    }
+    i
+}
+
+/// Scans forward from `start` while bytes satisfy `reg_name` AND are not `'\\'`.
+@inline(always)
+priv fn scan_reg_name_no_backslash(data: [u8], start: u64, end: u64) -> u64 {
+    let i: u64 = start
+    while i < end {
+        let b: u8 = data[i]
+        if b == 0x5Cu8 {
+            break
+        }
+        let flags: u8 = URI_LUT[b.to_u64()]
+        if (flags & BIT_REG_NAME) != 0u8 {
+            i += 1u64
+        } else if flags == BIT_NON_ASCII {
+            let step: Utf8Step = decode_utf8_at(data, i, end)
+            if step.valid && is_non_ascii_alnum(step.cp) {
+                i += step.width
+            } else {
+                break
+            }
+        } else {
+            break
+        }
+    }
+    i
+}
+
+/// Scans forward from `start` while bytes satisfy `reg_name || ':'` (userinfo scan).
+@inline(always)
+priv fn scan_userinfo_bytes(data: [u8], start: u64, end: u64) -> u64 {
+    let i: u64 = start
+    while i < end {
+        let b: u8 = data[i]
+        let flags: u8 = URI_LUT[b.to_u64()]
+        if (flags & BIT_REG_NAME) != 0u8 || b == 0x3Au8 {
+            i += 1u64
+        } else if flags == BIT_NON_ASCII {
+            let step: Utf8Step = decode_utf8_at(data, i, end)
+            if step.valid && is_non_ascii_alnum(step.cp) {
+                i += step.width
+            } else {
+                break
+            }
+        } else {
+            break
+        }
+    }
+    i
+}
+
+/// Returns `true` if `data[start..end]` contains any NUL byte (`0x00`).
+@inline(always)
+priv fn contains_nul(data: [u8], start: u64, end: u64) -> bool {
+    let i: u64 = start
+    while i < end {
+        if data[i] == 0x00u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// ASCII lowercase fold for a single byte.
+@inline(always)
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 0x41u8 && b <= 0x5Au8 { b + 32u8 } else { b }
+}
+
+/// Zero-allocation case-insensitive ASCII equality against a lowercase literal.
+@inline(always)
+priv fn eq_ascii_lower(data: [u8], start: u64, end: u64, lower: str) -> bool {
+    let target: [u8] = lower
+    let len: u64 = end - start
+    if len != target.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < len {
+        if ascii_lower(data[start + i]) != target[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Zero-allocation case-sensitive check for the substring `"ssh"` in `data[start..end]`,
+/// matching upstream `scheme.contains("ssh")`.
+@inline(always)
+priv fn contains_ssh_bytes(data: [u8], start: u64, end: u64) -> bool {
+    if end - start < 3u64 {
+        return false
+    }
+    let limit: u64 = end - 2u64
+    let i: u64 = start
+    while i < limit {
+        if data[i] == 0x73u8 && data[i + 1u64] == 0x73u8 && data[i + 2u64] == 0x68u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Zero-allocation check whether `data[start..end]` ends with `".git"`.
+@inline(always)
+priv fn ends_with_dot_git(data: [u8], start: u64, end: u64) -> bool {
+    if end - start < 4u64 {
+        return false
+    }
+    let p: u64 = end - 4u64
+    data[p] == 0x2Eu8
+        && data[p + 1u64] == 0x67u8
+        && data[p + 2u64] == 0x69u8
+        && data[p + 3u64] == 0x74u8
+}
+
+/// Finds the first occurrence of `needle` byte inside `data[start..end]`,
+/// returning `end` if not found.
+@inline(always)
+priv fn find_byte(data: [u8], start: u64, end: u64, needle: u8) -> u64 {
+    let i: u64 = start
+    while i < end {
+        if data[i] == needle {
+            return i
+        }
+        i += 1u64
+    }
+    end
+}
+
+/// Finds the first occurrence of `".git"` inside `data[start..end]`,
+/// returning `end` if not found.
+@inline(always)
+priv fn find_dot_git(data: [u8], start: u64, end: u64) -> u64 {
+    if end - start < 4u64 {
+        return end
+    }
+    let limit: u64 = end - 3u64
+    let i: u64 = start
+    while i < limit {
+        if data[i] == 0x2Eu8
+            && data[i + 1u64] == 0x67u8
+            && data[i + 2u64] == 0x69u8
+            && data[i + 3u64] == 0x74u8
+        {
+            return i
+        }
+        i += 1u64
+    }
+    end
+}
