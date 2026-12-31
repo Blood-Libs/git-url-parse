@@ -145,6 +145,27 @@ assert gl.subgroup_count == 2u64
   blocks rather than embedding full Unicode General Category tables, keeping
   binary and WASM sizes minimal.
 
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `git-url-parse` 0.6.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`4716268064103598941`), ABBA interleaving, and `5×` liveness gates. Full harness and all 300 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 292-git-url-parse Benchmark Workload (Git URL Parsing, Validation & Provider Extraction)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.070 ms/call | 0.823 ms/call | **Blood 11.71× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1692 KiB | 2224 KiB | -24% |
+| **Native ELF binary** (stripped release) | 163.4 KiB | 564.1 KiB | -71% |
+| **Release build time** (cold) | 1.7s | 6.7s | 3.9× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.098 ms/call | 1.450 ms/call | **Blood 14.74× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 21.2 KiB / **8.0 KiB** | 291.5 KiB / 105.0 KiB | -92% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 12.1 KiB / **6.1 KiB** | 233.6 KiB / 101.1 KiB | -94% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=38 executed=38 passed=38 failed=0 skipped=0 refused=0` (0.82s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 11.71× faster natively** (`0.070 ms` vs `0.823 ms`) and **Blood is 14.74× faster in WASM32** (-94% `Oz` gz), with `0 unsafe`, `caps: []`, -71% native ELF, and -24% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
+
 ## Credits & License
 
 - Licensed under the **MIT License** (see [`LICENSE`](LICENSE)).
