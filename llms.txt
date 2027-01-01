@@ -1,0 +1,25 @@
+# git-url-parse (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-dep Git URL parser, normalizer & GitHub/GitLab/Bitbucket/Azure DevOps provider extractor: @budget(max_heap_allocs: 0) & 100% git-url-parse 0.6.0 parity
+
+- Version: v0.1.0
+- Package name: git_url_parse
+- Install: `blood pkg add github:Blood-Libs/git-url-parse@v0.1.0 --name git_url_parse`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Parsers & Compilers
+- Repository: https://github.com/Blood-Libs/git-url-parse
+- Docs: https://blood-libs.github.io/git-url-parse/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.070 ms vs Rust 0.823 ms (11.71x Rust/Blood)
+- WASM32: Blood 0.098 ms vs Rust 1.450 ms
+- Native ELF: Blood 163.4 KiB vs Rust 564.1 KiB (-71%)
+- Peak RSS: Blood 1692 KiB vs Rust 2224 KiB (-24%)
+
+## Modules (4 source files, 3645 LOC, 11 pub fn)
+- `lut.blood` (368 LOC, 0 pub fn, 9 pub types)
+- `parser.blood` (742 LOC, 5 pub fn, 0 pub types)
+- `provider.blood` (701 LOC, 6 pub fn, 8 pub types)
+- `types.blood` (631 LOC, 0 pub fn, 7 pub types)
